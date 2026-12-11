@@ -55,6 +55,6 @@ pub fn run(options: &Options, stats: &Stats) -> Result<()> {
     let found = find::find_files(&options.dirs, &options.db, stats, &fsids)?;
     let checked = check::check_database(&db, found, stats)?;
     let groups = dedupe::groups(hash::hash_files(&db, checked, stats)?);
-    dedupe::dedupe(&groups, options, stats, &fsids)?;
+    dedupe::dedupe(&groups, &db, options, stats, &fsids)?;
     db.flush()
 }

@@ -203,7 +203,7 @@ fn hash_then_dedupe(fs: &Fs, between: impl FnOnce()) -> rdedupe::report::Counts 
         dry_run: false,
         verbose: false,
     };
-    rdedupe::dedupe::dedupe(&groups, &options, &stats, &fsids).unwrap();
+    rdedupe::dedupe::dedupe(&groups, &db, &options, &stats, &fsids).unwrap();
     db.flush().unwrap();
     stats.snapshot()
 }
@@ -237,6 +237,20 @@ fn a_hash_collision_is_harmless() {
         assert_eq!(counts.differs, 1);
         assert_eq!(counts.deduped, 0);
         assert!(!support::shared(&x, &y));
+
+        // Both wrong hashes were forgotten, so the next run hashes the two
+        // again, and finds nothing to dedupe.
+        let counts = support::run(&fs.db(), &[fs.root()]);
+        assert_eq!(
+            (counts.cache_hits, counts.hashed),
+            (0, 2),
+            "{kind:?} {counts:?}"
+        );
+        assert_eq!(
+            (counts.groups, counts.differs),
+            (0, 0),
+            "{kind:?} {counts:?}"
+        );
         assert_holds(&[&x], &x_data);
         assert_holds(&[&y], &y_data);
     }
@@ -263,6 +277,12 @@ fn files_changed_between_the_phases_are_left_alone() {
     assert_eq!(counts.stale, 1, "{counts:?}");
     assert_eq!(counts.differs, 1);
     assert_eq!(counts.deduped, 0);
+
+    // c's hash is wrong, and a's might have been: both were forgotten. With
+    // b changed too, the next run trusts no hash, and all three differ.
+    let counts = support::run(&fs.db(), &[fs.root()]);
+    assert_eq!((counts.cache_hits, counts.hashed), (0, 3), "{counts:?}");
+    assert_eq!((counts.differs, counts.deduped), (0, 0), "{counts:?}");
     assert_holds(&[&a], &data);
     assert_holds(&[&b], &new_b);
     assert_holds(&[&c], &new_c);

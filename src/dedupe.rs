@@ -13,7 +13,7 @@ use rayon::prelude::*;
 
 use crate::Options;
 use crate::check::Hashed;
-use crate::db::Hash;
+use crate::db::{Db, Hash};
 use crate::find::{FoundFile, FsIds, mtime_ns, open_nofollow};
 use crate::report::{self, Stats};
 use crate::sys::{self, Extent, FsId};
@@ -112,15 +112,22 @@ pub fn groups(hashed: Vec<Hashed>) -> Vec<Group> {
 }
 
 /// Dedupes every group in `groups`, in that order. Under `--dry-run`,
-/// everything but the FIDEDUPERANGE calls themselves is done.
-pub fn dedupe(groups: &[Group], options: &Options, stats: &Stats, fsids: &FsIds) -> Result<()> {
+/// everything but the FIDEDUPERANGE calls themselves is done. A hash in `db`
+/// found to be wrong is forgotten.
+pub fn dedupe(
+    groups: &[Group],
+    db: &Db,
+    options: &Options,
+    stats: &Stats,
+    fsids: &FsIds,
+) -> Result<()> {
     let bar = report::count_bar("Phase 4/4: deduping", groups.len() as u64, "groups");
     stats.show(&bar);
     // par_iter would split the list in halves for threads to take, and so
     // start on the small groups at the back right away. par_bridge hands
     // out the groups one by one, in order.
     groups.iter().par_bridge().for_each(|group| {
-        if let Err(e) = dedupe_group(group, options, stats, fsids) {
+        if let Err(e) = dedupe_group(group, db, options, stats, fsids) {
             stats.warn(format!("{e:#}"));
             Stats::add(&stats.errors, 1);
         }
@@ -130,7 +137,13 @@ pub fn dedupe(groups: &[Group], options: &Options, stats: &Stats, fsids: &FsIds)
     Ok(())
 }
 
-fn dedupe_group(group: &Group, options: &Options, stats: &Stats, fsids: &FsIds) -> Result<()> {
+fn dedupe_group(
+    group: &Group,
+    db: &Db,
+    options: &Options,
+    stats: &Stats,
+    fsids: &FsIds,
+) -> Result<()> {
     let files = check_files(group, stats, fsids);
     if files.len() < 2 {
         return Ok(());
@@ -171,6 +184,7 @@ fn dedupe_group(group: &Group, options: &Options, stats: &Stats, fsids: &FsIds) 
         SourceCache::Drop
     };
     sys::read_once(&source_file);
+    let mut source_forgotten = false;
     for dest in to_dedupe {
         let outcome = dedupe_file(&source_file, source_cache, dest, options.dry_run);
         match outcome {
@@ -188,11 +202,19 @@ fn dedupe_group(group: &Group, options: &Options, stats: &Stats, fsids: &FsIds) 
             }
             Ok(Outcome::Differs) => {
                 stats.warn(format!(
-                    "{}: differs from {} despite the same hash",
+                    "{}: differs from {} despite the same hash, both will be hashed again next run",
                     dest.file.path.display(),
                     source.file.path.display()
                 ));
                 Stats::add(&stats.differs, 1);
+                // One of the two hashes is wrong: a file was changed in a
+                // way its mtime doesn't show. Which one can't be told, so
+                // both are forgotten.
+                db.delete(dest.file.path.clone());
+                if !source_forgotten {
+                    db.delete(source.file.path.clone());
+                    source_forgotten = true;
+                }
             }
             Ok(Outcome::Changed) => stats.stale(&dest.file.path),
             Err(e) => stats.error(&dest.file.path, e),
