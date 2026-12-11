@@ -222,23 +222,21 @@ impl Counts {
     /// highlighted: it matters most.
     pub fn print_summary(&self, options: &Options) {
         println!("Scanned {} files ({})", self.files, human(self.file_bytes));
-        if options.verbose {
-            println!(
-                "Hashes from the database: {}, hashed: {} ({})",
-                self.cache_hits,
-                self.hashed,
-                human(self.hashed_bytes)
-            );
-            println!(
-                "Groups of identical files: {}, files already shared: {}",
-                self.groups, self.already_shared
-            );
-            if self.pruned > 0 {
-                println!("Removed from the database: {}", self.pruned);
-            }
-            if self.stale > 0 {
-                println!("Changed since they were hashed: {}", self.stale);
-            }
+        println!(
+            "Database cache hits: {}, hashed: {} ({})",
+            self.cache_hits,
+            self.hashed,
+            human(self.hashed_bytes)
+        );
+        println!(
+            "Groups of identical files: {}, files already shared: {}",
+            self.groups, self.already_shared
+        );
+        if self.pruned > 0 {
+            println!("Removed from the database: {}", self.pruned);
+        }
+        if self.stale > 0 {
+            println!("Changed since they were hashed: {}", self.stale);
         }
         if self.differs > 0 {
             println!("Found to differ by the kernel: {}", self.differs);
