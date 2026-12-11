@@ -33,7 +33,7 @@ pub struct Counts {
     pub deduped: u64,
     /// Their total size.
     pub deduped_bytes: u64,
-    /// Files that changed since they were hashed, left for the next run.
+    /// Files that changed or went away during the run, left for the next.
     pub stale: u64,
     /// Files the kernel found to differ from their source after all.
     pub differs: u64,
@@ -59,11 +59,22 @@ pub struct Stats {
     pub stale: AtomicU64,
     pub differs: AtomicU64,
     pub errors: AtomicU64,
+    /// Whether to report what's only worth knowing with --verbose.
+    verbose: bool,
     /// The progress bar shown, if any.
     bar: Mutex<Option<ProgressBar>>,
 }
 
 impl Stats {
+    /// Counts starting at zero. With `verbose`, minor matters are reported
+    /// too, such as each file that changed during the run.
+    pub fn new(verbose: bool) -> Stats {
+        Stats {
+            verbose,
+            ..Stats::default()
+        }
+    }
+
     /// Adds `n` to a count: `Stats::add(&stats.hashed, 1)`.
     pub fn add(count: &AtomicU64, n: u64) {
         count.fetch_add(n, Ordering::Relaxed);
@@ -115,6 +126,20 @@ impl Stats {
     /// Prints a message to stderr, above the progress bar.
     pub fn warn(&self, message: impl Display) {
         self.above_bar(|| eprintln!("{message}"));
+    }
+
+    /// Prints a message to stderr about `path`, only with --verbose.
+    pub fn note(&self, path: &Path, message: impl Display) {
+        if self.verbose {
+            self.warn(format!("{}: {message}", path.display()));
+        }
+    }
+
+    /// Counts a file that changed or went away during the run, which the
+    /// next run will pick up. Not an error: files change all the time.
+    pub fn stale(&self, path: &Path) {
+        self.note(path, "changed during the run, skipped");
+        Stats::add(&self.stale, 1);
     }
 
     /// Reports a problem with one file or directory, and counts it.
@@ -236,7 +261,7 @@ impl Counts {
             println!("Removed from the database: {}", self.pruned);
         }
         if self.stale > 0 {
-            println!("Changed since they were hashed: {}", self.stale);
+            println!("Changed during the run, skipped: {}", self.stale);
         }
         if self.differs > 0 {
             println!("Found to differ by the kernel: {}", self.differs);

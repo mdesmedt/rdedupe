@@ -29,7 +29,8 @@ struct Args {
     /// the database, and report what would be deduped.
     #[arg(long)]
     dry_run: bool,
-    /// Print every file deduped, as `source -> destination (size)`.
+    /// Print every file deduped, as `source -> destination (size)`, and
+    /// every file skipped because it changed or went away during the run.
     #[arg(short, long)]
     verbose: bool,
     /// How many files to work on at once. Defaults to one per CPU, or to 1
@@ -61,7 +62,7 @@ fn main() -> ExitCode {
         dry_run: args.dry_run,
         verbose: args.verbose,
     };
-    let stats = Stats::default();
+    let stats = Stats::new(options.verbose);
     let result = rdedupe::run(&options, &stats);
 
     let counts = stats.snapshot();

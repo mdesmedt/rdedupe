@@ -39,7 +39,7 @@ pub struct Options {
     pub dirs: Vec<PathBuf>,
     /// Do everything but the FIDEDUPERANGE calls.
     pub dry_run: bool,
-    /// Print every file deduped.
+    /// Print every file deduped, and every file skipped because it changed.
     pub verbose: bool,
 }
 

@@ -160,7 +160,7 @@ fn dedupe_group(
     let source_file = match reopen(source) {
         Ok(Some(file)) => file,
         Ok(None) => {
-            Stats::add(&stats.stale, 1);
+            stats.stale(&source.entry.path);
             return Ok(());
         }
         Err(e) => {
@@ -197,7 +197,7 @@ fn dedupe_group(
                 ));
                 Stats::add(&stats.differs, 1);
             }
-            Ok(Outcome::Changed) => Stats::add(&stats.stale, 1),
+            Ok(Outcome::Changed) => stats.stale(&dest.entry.path),
             Err(e) => stats.error(&dest.entry.path, e),
         }
     }
@@ -238,7 +238,7 @@ fn check_files(
             }
         };
         if !unchanged(&meta, &entry) {
-            Stats::add(&stats.stale, 1);
+            stats.stale(&entry.path);
             continue;
         }
         match fsids.get(meta.dev(), &entry.path) {
@@ -265,9 +265,14 @@ fn check_files(
     files
 }
 
-/// Opens a file again, if it is still the one that was checked.
+/// Opens a file again, if it is still the one that was checked: None if it
+/// changed or went away since.
 fn reopen(candidate: &Candidate) -> io::Result<Option<File>> {
-    let file = open_nofollow(&candidate.entry.path)?;
+    let file = match open_nofollow(&candidate.entry.path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
     let meta = file.metadata()?;
     if meta.dev() == candidate.dev && unchanged(&meta, &candidate.entry) {
         Ok(Some(file))

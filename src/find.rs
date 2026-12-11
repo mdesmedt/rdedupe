@@ -182,6 +182,10 @@ impl Walk<'_> {
     fn walk<'s>(&'s self, scope: &rayon::Scope<'s>, dir: PathBuf, dir_dev: u64) {
         let entries = match fs::read_dir(&dir) {
             Ok(entries) => entries,
+            // Removed since its parent was read.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return self.stats.note(&dir, "went away during the run, skipped");
+            }
             Err(e) => return self.stats.error(&dir, e),
         };
         for entry in entries {
@@ -196,6 +200,11 @@ impl Walk<'_> {
             // As lstat: a symlink is never followed.
             let meta = match entry.metadata() {
                 Ok(meta) => meta,
+                // Removed since the directory was read.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    self.stats.note(&path, "went away during the run, skipped");
+                    continue;
+                }
                 Err(e) => {
                     self.stats.error(&path, e);
                     continue;

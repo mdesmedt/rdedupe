@@ -7,7 +7,7 @@ use std::io::{self, Read};
 use std::os::unix::fs::MetadataExt;
 use std::sync::Mutex;
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use indicatif::ProgressBar;
 use rayon::prelude::*;
 
@@ -29,7 +29,8 @@ pub fn hash_files(db: &Db, checked: Checked, stats: &Stats) -> Result<HashSet<Gr
     let groups = Mutex::new(checked.groups);
     checked.to_hash.par_iter().for_each(|file| {
         let hash = match hash_and_store(db, file, stats, &bar) {
-            Ok(hash) => hash,
+            Ok(Some(hash)) => hash,
+            Ok(None) => return stats.stale(&file.path),
             Err(e) => return stats.error(&file.path, e),
         };
         groups.lock().unwrap().insert(Group::new(file, hash));
@@ -40,9 +41,17 @@ pub fn hash_files(db: &Db, checked: Checked, stats: &Stats) -> Result<HashSet<Gr
     Ok(groups.into_inner().unwrap())
 }
 
-/// Hashes the file, and stores the hash in the database.
-fn hash_and_store(db: &Db, file: &FoundFile, stats: &Stats, bar: &ProgressBar) -> Result<Hash> {
-    let hash = hash_file(file, bar)?;
+/// Hashes the file, and stores the hash in the database. None if the file
+/// changed or went away since it was found.
+fn hash_and_store(
+    db: &Db,
+    file: &FoundFile,
+    stats: &Stats,
+    bar: &ProgressBar,
+) -> io::Result<Option<Hash>> {
+    let Some(hash) = hash_file(file, bar)? else {
+        return Ok(None);
+    };
     Stats::add(&stats.hashed, 1);
     Stats::add(&stats.hashed_bytes, file.size);
     db.upsert(Entry {
@@ -53,7 +62,7 @@ fn hash_and_store(db: &Db, file: &FoundFile, stats: &Stats, bar: &ProgressBar) -
         mtime_ns: file.mtime_ns,
         hash,
     });
-    Ok(hash)
+    Ok(Some(hash))
 }
 
 /// How much is read at a time.
@@ -65,8 +74,13 @@ const BUFFER: usize = 1 << 20;
 const DROP_EVERY: u64 = 64 << 20;
 
 /// Reads and hashes the whole file. The bar moves along as it is read.
-fn hash_file(file: &FoundFile, bar: &ProgressBar) -> Result<Hash> {
-    let mut opened = open_nofollow(&file.path)?;
+/// None if the file changed or went away since it was found.
+fn hash_file(file: &FoundFile, bar: &ProgressBar) -> io::Result<Option<Hash>> {
+    let mut opened = match open_nofollow(&file.path) {
+        Ok(opened) => opened,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
     sys::read_once(&opened);
     let result = hash_reading(&mut opened, bar);
     sys::drop_cache(&opened, 0, 0);
@@ -74,9 +88,9 @@ fn hash_file(file: &FoundFile, bar: &ProgressBar) -> Result<Hash> {
 
     let meta = opened.metadata()?;
     if meta.ino() != file.ino || meta.len() != file.size || mtime_ns(&meta) != file.mtime_ns {
-        bail!("changed since it was found");
+        return Ok(None);
     }
-    Ok(*hasher.finalize().as_bytes())
+    Ok(Some(*hasher.finalize().as_bytes()))
 }
 
 /// Hashes what's left of `file`, dropping what it has read from the page
