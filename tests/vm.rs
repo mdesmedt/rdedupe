@@ -167,7 +167,8 @@ fn hash_then_dedupe(fs: &Fs, between: impl FnOnce()) -> rdedupe::report::Counts 
     let dirs = [fs.root().to_path_buf()];
     let found = rdedupe::find::find_files(&dirs, &fs.db(), &stats, &fsids).unwrap();
     let checked = rdedupe::check::check_database(&db, &found, &stats).unwrap();
-    let worklist = rdedupe::hash::hash_files(&db, checked, &stats).unwrap();
+    let groups =
+        rdedupe::dedupe::largest_first(rdedupe::hash::hash_files(&db, checked, &stats).unwrap());
     between();
     let options = rdedupe::Options {
         db: fs.db(),
@@ -175,7 +176,7 @@ fn hash_then_dedupe(fs: &Fs, between: impl FnOnce()) -> rdedupe::report::Counts 
         dry_run: false,
         verbose: false,
     };
-    rdedupe::dedupe::dedupe(&db, &worklist, &options, &stats, &fsids).unwrap();
+    rdedupe::dedupe::dedupe(&db, &groups, &options, &stats, &fsids).unwrap();
     db.flush().unwrap();
     stats.snapshot()
 }

@@ -2,6 +2,7 @@
 //! with that content on the same filesystem, and make them share one copy of
 //! it through FIDEDUPERANGE.
 
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, Metadata};
 use std::io;
@@ -11,7 +12,7 @@ use anyhow::Result;
 use rayon::prelude::*;
 
 use crate::Options;
-use crate::check::{Group, Worklist};
+use crate::check::Group;
 use crate::db::{Db, Entry, Hash};
 use crate::find::{FsIds, mtime_ns, open_nofollow};
 use crate::report::{self, Stats};
@@ -75,11 +76,19 @@ fn choose_source(files: &[Candidate]) -> usize {
     best
 }
 
-/// Dedupes every group in `worklist`. Under `--dry-run`, everything but the
-/// FIDEDUPERANGE calls themselves is done.
+/// The groups, largest files first: phase 4 then frees the most space
+/// soonest, and doesn't end on one large group running alone.
+pub fn largest_first(groups: HashSet<Group>) -> Vec<Group> {
+    let mut groups: Vec<Group> = groups.into_iter().collect();
+    groups.sort_unstable_by_key(|group| Reverse(group.size));
+    groups
+}
+
+/// Dedupes every group in `groups`, in that order. Under `--dry-run`,
+/// everything but the FIDEDUPERANGE calls themselves is done.
 pub fn dedupe(
     db: &Db,
-    worklist: &Worklist,
+    groups: &[Group],
     options: &Options,
     stats: &Stats,
     fsids: &FsIds,
@@ -87,16 +96,17 @@ pub fn dedupe(
     // Most contents belong to just one file, and there is nothing to do for
     // them. Ask the database which have more, all at once.
     let duplicated: HashSet<(FsId, u64, Hash)> = db.duplicated_contents()?.into_iter().collect();
-    let mut groups = Vec::new();
-    for group in worklist {
-        if duplicated.contains(&(group.fsid, group.size, group.hash)) {
-            groups.push(group);
-        }
-    }
+    let groups: Vec<&Group> = groups
+        .iter()
+        .filter(|group| duplicated.contains(&(group.fsid, group.size, group.hash)))
+        .collect();
 
     let bar = report::count_bar("Phase 4/4: deduping", groups.len() as u64, "groups");
     stats.show(&bar);
-    groups.par_iter().for_each(|group| {
+    // par_iter would split the list in halves for threads to take, and so
+    // start on the small groups at the back right away. par_bridge hands
+    // out the groups one by one, in order.
+    groups.iter().par_bridge().for_each(|group| {
         if let Err(e) = dedupe_group(db, group, options, stats, fsids) {
             stats.warn(format!("{e:#}"));
             Stats::add(&stats.errors, 1);

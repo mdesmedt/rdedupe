@@ -1,5 +1,5 @@
 //! Phase 2: look every found file up in the database. A file with an up to
-//! date hash there goes straight into the worklist; the rest are left for
+//! date hash there goes straight into the groups for phase 4; the rest are left for
 //! phase 3 to hash. Files the database knows of that are gone are forgotten.
 
 use std::collections::HashSet;
@@ -34,13 +34,10 @@ impl Group {
     }
 }
 
-/// Every distinct content found.
-pub type Worklist = HashSet<Group>;
-
 /// What phase 2 found out.
 pub struct Checked<'a> {
     /// The contents of the files the database had up to date hashes for.
-    pub worklist: Worklist,
+    pub groups: HashSet<Group>,
     /// The files that still need hashing.
     pub to_hash: Vec<&'a FoundFile>,
 }
@@ -54,13 +51,13 @@ pub fn check_database<'a>(db: &Db, found: &'a Found, stats: &Stats) -> Result<Ch
     );
     stats.show(&bar);
 
-    let worklist = Mutex::new(Worklist::new());
+    let groups = Mutex::new(HashSet::new());
     let to_hash = Mutex::new(Vec::new());
     found.files.par_iter().for_each(|file| {
         match known_hash(db, file) {
             Ok(Some(hash)) => {
                 Stats::add(&stats.cache_hits, 1);
-                worklist.lock().unwrap().insert(Group::new(file, hash));
+                groups.lock().unwrap().insert(Group::new(file, hash));
             }
             Ok(None) => to_hash.lock().unwrap().push(file),
             Err(e) => stats.error(&file.path, e),
@@ -75,7 +72,7 @@ pub fn check_database<'a>(db: &Db, found: &'a Found, stats: &Stats) -> Result<Ch
     }
     db.flush()?;
     Ok(Checked {
-        worklist: worklist.into_inner().unwrap(),
+        groups: groups.into_inner().unwrap(),
         to_hash: to_hash.into_inner().unwrap(),
     })
 }

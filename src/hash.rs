@@ -1,6 +1,7 @@
 //! Phase 3: hash the files the database had no up to date hash for, store
-//! the hashes, and complete the worklist for phase 4.
+//! the hashes, and complete the groups for phase 4.
 
+use std::collections::HashSet;
 use std::os::unix::fs::MetadataExt;
 use std::sync::Mutex;
 
@@ -8,33 +9,33 @@ use anyhow::{Result, bail};
 use indicatif::ProgressBar;
 use rayon::prelude::*;
 
-use crate::check::{Checked, Group, Worklist};
+use crate::check::{Checked, Group};
 use crate::db::{Db, Entry, Hash};
 use crate::find::{FoundFile, mtime_ns, open_nofollow};
 use crate::report::{self, Stats};
 use crate::sys;
 
 /// Hashes the files phase 2 left over, and stores their hashes in the
-/// database. Returns the worklist: the distinct contents of all files found.
-pub fn hash_files(db: &Db, checked: Checked, stats: &Stats) -> Result<Worklist> {
+/// database. Returns the distinct contents of all files found.
+pub fn hash_files(db: &Db, checked: Checked, stats: &Stats) -> Result<HashSet<Group>> {
     // The bar moves only as file data is read, so the speed and time left
     // it shows are right.
     let total_bytes = checked.to_hash.iter().map(|file| file.size).sum();
     let bar = report::bytes_bar("Phase 3/4: hashing", total_bytes);
     stats.show(&bar);
 
-    let worklist = Mutex::new(checked.worklist);
+    let groups = Mutex::new(checked.groups);
     checked.to_hash.par_iter().for_each(|file| {
         let hash = match hash_and_store(db, file, stats, &bar) {
             Ok(hash) => hash,
             Err(e) => return stats.error(&file.path, e),
         };
-        worklist.lock().unwrap().insert(Group::new(file, hash));
+        groups.lock().unwrap().insert(Group::new(file, hash));
     });
     bar.finish();
 
     db.flush()?;
-    Ok(worklist.into_inner().unwrap())
+    Ok(groups.into_inner().unwrap())
 }
 
 /// Hashes the file, and stores the hash in the database.

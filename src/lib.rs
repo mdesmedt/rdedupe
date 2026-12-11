@@ -49,7 +49,7 @@ pub fn run(options: &Options, stats: &Stats) -> Result<()> {
     let fsids = FsIds::default();
     let found = find::find_files(&options.dirs, &options.db, stats, &fsids)?;
     let checked = check::check_database(&db, &found, stats)?;
-    let worklist = hash::hash_files(&db, checked, stats)?;
-    dedupe::dedupe(&db, &worklist, options, stats, &fsids)?;
+    let groups = dedupe::largest_first(hash::hash_files(&db, checked, stats)?);
+    dedupe::dedupe(&db, &groups, options, stats, &fsids)?;
     db.flush()
 }
