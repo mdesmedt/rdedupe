@@ -1,11 +1,14 @@
-//! The hash database: one SQLite table of files, keyed by path.
+//! The hash database: an SQLite table of files, keyed by directory and name,
+//! with the directories and filesystems in tables of their own. Storing each
+//! directory path once, rather than in the path of every file below it, keeps
+//! the database less than half the size.
 //!
 //! Any thread can read: each read borrows a connection from a small pool, and
 //! WAL mode lets them run side by side. Writes are sent to a single writer
 //! thread, which commits them in batches as the run goes. A killed run loses
 //! at most the last second or so of hashing.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -35,21 +38,42 @@ pub struct Entry {
 }
 
 /// Bumped whenever the schema changes.
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 /// Paths are stored as raw bytes, as Linux has them: they need not be UTF-8.
+/// A file's path is its directory's path joined with its name.
+///
+/// `files` has no rowid: its key is short, and `files_size` then refers to a
+/// file by that key instead of a rowid, so no third index is needed.
 const SCHEMA: &str = "
+CREATE TABLE filesystems(
+    id   INTEGER PRIMARY KEY,
+    fsid BLOB UNIQUE NOT NULL
+);
+-- Only directories that hold a stored file.
+CREATE TABLE dirs(
+    id   INTEGER PRIMARY KEY,
+    path BLOB UNIQUE NOT NULL
+);
 CREATE TABLE files(
-    path     BLOB PRIMARY KEY NOT NULL,
-    fsid     BLOB NOT NULL,
+    dir      INTEGER NOT NULL REFERENCES dirs(id),
+    name     BLOB NOT NULL,
+    fs       INTEGER NOT NULL REFERENCES filesystems(id),
     ino      INTEGER NOT NULL,
     size     INTEGER NOT NULL,
     mtime_ns INTEGER NOT NULL,
-    hash     BLOB NOT NULL
-);
--- Finds the files with the same contents, on the same filesystem.
-CREATE INDEX files_contents ON files(size, hash, fsid);
+    hash     BLOB NOT NULL,
+    PRIMARY KEY (dir, name)
+) WITHOUT ROWID;
+-- Finds the files of one size, to compare hashes. That narrows it down
+-- enough: an index on the hash as well would double its size.
+CREATE INDEX files_size ON files(size);
 ";
+
+/// The columns `read_entry` reads, from `files f` joined to `dirs d` and
+/// `filesystems s`.
+const ENTRY_COLUMNS: &str = "d.path AS dir, f.name, s.fsid, f.ino, f.size, f.mtime_ns, f.hash";
+const ENTRY_TABLES: &str = "files f JOIN dirs d ON d.id = f.dir JOIN filesystems s ON s.id = f.fs";
 
 /// The writer commits after this many writes, or this long after the first.
 const BATCH_SIZE: usize = 1000;
@@ -78,6 +102,29 @@ fn path_bytes(path: &Path) -> &[u8] {
     path.as_os_str().as_bytes()
 }
 
+/// A file's path as it is stored: its directory and its name.
+fn split_path(path: &Path) -> (&[u8], &[u8]) {
+    match (path.parent(), path.file_name()) {
+        (Some(dir), Some(name)) => (path_bytes(dir), name.as_bytes()),
+        // Not a path to a file, such as `/` or `a/..`. Never stored, but kept
+        // whole so it still reads back as it was written.
+        _ => (b"", path_bytes(path)),
+    }
+}
+
+fn join_path(dir: Vec<u8>, name: &[u8]) -> PathBuf {
+    PathBuf::from(OsString::from_vec(dir)).join(OsStr::from_bytes(name))
+}
+
+/// `dir` as a stored directory path: without a trailing slash.
+fn dir_bytes(dir: &Path) -> &[u8] {
+    let mut bytes = path_bytes(dir);
+    while bytes.len() > 1 && bytes.ends_with(b"/") {
+        bytes = &bytes[..bytes.len() - 1];
+    }
+    bytes
+}
+
 /// The range of stored paths that lie below `dir`. Paths compare as bytes,
 /// so that is everything from `dir/` up to, not including, `dir0`, as `0` is
 /// the character after `/`.
@@ -94,7 +141,7 @@ pub fn paths_below(dir: &Path) -> (Vec<u8>, Vec<u8>) {
 
 fn read_entry(row: &rusqlite::Row) -> rusqlite::Result<Entry> {
     Ok(Entry {
-        path: PathBuf::from(OsString::from_vec(row.get("path")?)),
+        path: join_path(row.get("dir")?, &row.get::<_, Vec<u8>>("name")?),
         fsid: FsId(row.get("fsid")?),
         // Stored as i64, which SQLite integers are; see `write_batch`.
         ino: row.get::<_, i64>("ino")? as u64,
@@ -179,27 +226,38 @@ impl Db {
     /// What is stored for `path`, if anything.
     pub fn by_path(&self, path: &Path) -> Result<Option<Entry>> {
         self.read(|conn| {
-            conn.prepare_cached("SELECT * FROM files WHERE path = ?1")?
-                .query_row([path_bytes(path)], read_entry)
-                .optional()
+            let (dir, name) = split_path(path);
+            conn.prepare_cached(&format!(
+                "SELECT {ENTRY_COLUMNS} FROM {ENTRY_TABLES} WHERE d.path = ?1 AND f.name = ?2"
+            ))?
+            .query_row([dir, name], read_entry)
+            .optional()
         })
     }
 
     /// Every file on filesystem `fsid` with this size and hash.
     pub fn by_content(&self, fsid: FsId, size: u64, hash: &Hash) -> Result<Vec<Entry>> {
         self.read(|conn| {
-            conn.prepare_cached("SELECT * FROM files WHERE size = ?1 AND hash = ?2 AND fsid = ?3")?
-                .query_map(params![size as i64, hash, fsid.0], read_entry)?
-                .collect()
+            conn.prepare_cached(&format!(
+                "SELECT {ENTRY_COLUMNS} FROM {ENTRY_TABLES}
+                 WHERE f.size = ?1 AND f.hash = ?2 AND s.fsid = ?3"
+            ))?
+            .query_map(params![size as i64, hash, fsid.0], read_entry)?
+            .collect()
         })
     }
 
     /// Every (filesystem, size, hash) that more than one file has.
+    ///
+    /// Grouped by hash first so that SQLite sorts the table, which is quick,
+    /// rather than walk `files_size` and look up every file it lists.
     pub fn duplicated_contents(&self) -> Result<Vec<(FsId, u64, Hash)>> {
         self.read(|conn| {
             conn.prepare_cached(
-                "SELECT fsid, size, hash FROM files
-                 GROUP BY size, hash, fsid HAVING count(*) > 1",
+                "SELECT s.fsid, g.size, g.hash
+                 FROM (SELECT fs, size, hash FROM files
+                       GROUP BY hash, size, fs HAVING count(*) > 1) g
+                 JOIN filesystems s ON s.id = g.fs",
             )?
             .query_map([], |row| {
                 let fsid = FsId(row.get(0)?);
@@ -215,11 +273,14 @@ impl Db {
     pub fn paths_under(&self, dir: &Path, fsid: FsId) -> Result<Vec<PathBuf>> {
         let (from, to) = paths_below(dir);
         self.read(|conn| {
+            // The files in `dir` itself, and those in the directories below.
             conn.prepare_cached(
-                "SELECT path FROM files WHERE path >= ?1 AND path < ?2 AND fsid = ?3",
+                "SELECT d.path, f.name
+                 FROM files f JOIN dirs d ON d.id = f.dir JOIN filesystems s ON s.id = f.fs
+                 WHERE (d.path = ?1 OR (d.path >= ?2 AND d.path < ?3)) AND s.fsid = ?4",
             )?
-            .query_map(params![from, to, fsid.0], |row| {
-                Ok(PathBuf::from(OsString::from_vec(row.get(0)?)))
+            .query_map(params![dir_bytes(dir), from, to, fsid.0], |row| {
+                Ok(join_path(row.get(0)?, &row.get::<_, Vec<u8>>(1)?))
             })?
             .collect()
         })
@@ -298,17 +359,25 @@ fn gather_batch(first: Write, received: &Receiver<Write>) -> Vec<Write> {
 }
 
 fn write_batch(conn: &mut Connection, batch: &[Write]) -> rusqlite::Result<()> {
-    let tx = conn.transaction()?;
+    // Take the write lock right away. A transaction that reads first (the
+    // directory and filesystem ids) and only then writes can't wait for the
+    // lock: if another run committed in between, its snapshot is stale and
+    // SQLite fails it at once with "database is locked".
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     for write in batch {
         match write {
             Write::Upsert(e) => {
+                let (dir, name) = split_path(&e.path);
+                let dir = id_of(&tx, "dirs", "path", dir)?;
+                let fs = id_of(&tx, "filesystems", "fsid", &e.fsid.0)?;
                 tx.prepare_cached(
-                    "INSERT OR REPLACE INTO files (path, fsid, ino, size, mtime_ns, hash)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    "INSERT OR REPLACE INTO files (dir, name, fs, ino, size, mtime_ns, hash)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 )?
                 .execute(params![
-                    path_bytes(&e.path),
-                    e.fsid.0,
+                    dir,
+                    name,
+                    fs,
                     // Bit for bit: an inode number may not fit in an i64.
                     e.ino as i64,
                     e.size as i64,
@@ -317,13 +386,43 @@ fn write_batch(conn: &mut Connection, batch: &[Write]) -> rusqlite::Result<()> {
                 ])?;
             }
             Write::Delete(path) => {
-                tx.prepare_cached("DELETE FROM files WHERE path = ?1")?
-                    .execute([path_bytes(path)])?;
+                let (dir, name) = split_path(path);
+                let dir: Option<i64> = tx
+                    .prepare_cached("SELECT id FROM dirs WHERE path = ?1")?
+                    .query_row([dir], |row| row.get(0))
+                    .optional()?;
+                if let Some(dir) = dir {
+                    tx.prepare_cached("DELETE FROM files WHERE dir = ?1 AND name = ?2")?
+                        .execute(params![dir, name])?;
+                    // Forget the directory too once it holds no stored file.
+                    tx.prepare_cached(
+                        "DELETE FROM dirs
+                         WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM files WHERE dir = ?1)",
+                    )?
+                    .execute([dir])?;
+                }
             }
             Write::Flush(_) => {}
         }
     }
     tx.commit()
+}
+
+/// The id of the row of `table` whose `column` is `value`, added if there is
+/// none yet.
+fn id_of(tx: &Transaction, table: &str, column: &str, value: &[u8]) -> rusqlite::Result<i64> {
+    let found = tx
+        .prepare_cached(&format!("SELECT id FROM {table} WHERE {column} = ?1"))?
+        .query_row([value], |row| row.get(0))
+        .optional()?;
+    match found {
+        Some(id) => Ok(id),
+        None => {
+            tx.prepare_cached(&format!("INSERT INTO {table} ({column}) VALUES (?1)"))?
+                .execute([value])?;
+            Ok(tx.last_insert_rowid())
+        }
+    }
 }
 
 #[cfg(test)]
@@ -398,6 +497,71 @@ mod tests {
         // Everything was written to disk and is still there after a reopen.
         let db = Db::open(&path).unwrap();
         assert!(db.by_path(Path::new("/y/three")).unwrap().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn paths_split_and_join_back() {
+        for path in ["/x/one", "/one", "/a/b/c", "relative", "/", "/a/.."] {
+            let (dir, name) = split_path(Path::new(path));
+            assert_eq!(join_path(dir.to_vec(), name), Path::new(path), "{path}");
+        }
+        assert_eq!(split_path(Path::new("/one")), (&b"/"[..], &b"one"[..]));
+        assert_eq!(dir_bytes(Path::new("/a/b//")), b"/a/b");
+        assert_eq!(dir_bytes(Path::new("/")), b"/");
+    }
+
+    #[test]
+    fn paths_under_and_forgotten_directories() {
+        let dir = std::env::temp_dir().join(format!("rdedupe-unit-dirs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("db.sqlite")).unwrap();
+        for path in [
+            "/top",
+            "/a/one",
+            "/a/b/two",
+            "/a/b/c/three",
+            "/ab/four",
+            "/a-b/five",
+        ] {
+            db.upsert(entry(path, 1));
+        }
+        let mut other = entry("/a/other_fs", 1);
+        other.fsid = FsId([8; 16]);
+        db.upsert(other);
+        db.flush().unwrap();
+
+        let fs = FsId([7; 16]);
+        let under = |dir: &str| {
+            let mut paths = db.paths_under(Path::new(dir), fs).unwrap();
+            paths.sort();
+            paths
+        };
+        let paths = |list: &[&str]| list.iter().map(PathBuf::from).collect::<Vec<_>>();
+        assert_eq!(under("/a"), paths(&["/a/b/c/three", "/a/b/two", "/a/one"]));
+        assert_eq!(under("/a/"), under("/a"));
+        assert_eq!(under("/a/b/c"), paths(&["/a/b/c/three"]));
+        assert_eq!(under("/").len(), 6);
+        assert_eq!(
+            db.by_path(Path::new("/top")).unwrap(),
+            Some(entry("/top", 1))
+        );
+        assert_eq!(db.duplicated_contents().unwrap(), vec![(fs, 8192, [1; 32])]);
+
+        // A directory goes once its last file does.
+        let dirs = || {
+            db.read(|conn| conn.query_row("SELECT count(*) FROM dirs", [], |row| row.get(0)))
+                .unwrap()
+        };
+        let before: i64 = dirs();
+        db.delete(PathBuf::from("/a/b/c/three"));
+        db.delete(PathBuf::from("/a/one"));
+        db.delete(PathBuf::from("/nowhere/at_all"));
+        db.flush().unwrap();
+        assert_eq!(dirs(), before - 1);
+        assert_eq!(under("/a"), paths(&["/a/b/two"]));
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

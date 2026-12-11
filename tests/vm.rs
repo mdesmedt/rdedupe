@@ -11,10 +11,11 @@
 mod support;
 
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, symlink};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use rdedupe::db::Db;
@@ -189,13 +190,16 @@ fn a_hash_collision_is_harmless() {
         let x = fs.write("x", &x_data);
         let y = fs.write("y", &y_data);
 
-        // Make the database claim y has x's contents.
+        // Make the database claim y has x's contents. Both are in the root.
         let counts = hash_then_dedupe(&fs, || {
             let changed = support::sql(&fs.db())
                 .execute(
-                    "UPDATE files SET hash = (SELECT hash FROM files WHERE path = ?1)
-                     WHERE path = ?2",
-                    [x.as_os_str().as_bytes(), y.as_os_str().as_bytes()],
+                    "UPDATE files SET hash = (
+                         SELECT hash FROM files
+                         WHERE dir = (SELECT id FROM dirs WHERE path = ?1) AND name = ?2)
+                     WHERE dir = (SELECT id FROM dirs WHERE path = ?1) AND name = ?3",
+                    // Names are BLOBs, which never equal a TEXT literal.
+                    [fs.root().as_os_str().as_bytes(), b"x", b"y"],
                 )
                 .unwrap();
             assert_eq!(changed, 1);
@@ -414,14 +418,17 @@ fn odd_names_symlinks_and_hard_links() {
     assert!(support::shared(&a, &odd));
     assert_holds(&[&a, &odd], &data);
 
-    let paths: HashSet<Vec<u8>> = support::sql(&fs.db())
-        .prepare("SELECT path FROM files")
+    let paths: HashSet<PathBuf> = support::sql(&fs.db())
+        .prepare("SELECT d.path, f.name FROM files f JOIN dirs d ON d.id = f.dir")
         .unwrap()
-        .query_map([], |r| r.get(0))
+        .query_map([], |r| {
+            let (dir, name): (Vec<u8>, Vec<u8>) = (r.get(0)?, r.get(1)?);
+            Ok(PathBuf::from(OsStr::from_bytes(&dir)).join(OsStr::from_bytes(&name)))
+        })
         .unwrap()
         .map(Result::unwrap)
         .collect();
-    assert!(paths.contains(odd.as_os_str().as_bytes()));
+    assert!(paths.contains(&odd));
 }
 
 #[test]
