@@ -16,7 +16,7 @@ use crate::check::Hashed;
 use crate::db::{Db, Hash};
 use crate::find::{FoundFile, FsIds, mtime_ns, open_nofollow};
 use crate::report::{self, Stats};
-use crate::sys::{self, Extent, FsId};
+use crate::sys::{self, Extent, FsId, Storage};
 
 /// The most one FIDEDUPERANGE call is asked to compare. btrfs caps a single
 /// call at 16 MiB.
@@ -40,8 +40,9 @@ pub struct Group {
 struct Candidate {
     file: FoundFile,
     dev: u64,
-    /// Where its data is stored, if FIEMAP could tell.
-    extents: Option<Vec<Extent>>,
+    /// Where its data is stored: its extents, or Unknown. Never Inline, as
+    /// such a file is left out.
+    storage: Storage,
 }
 
 /// What became of one file.
@@ -62,8 +63,12 @@ fn unchanged(meta: &Metadata, file: &FoundFile) -> bool {
 }
 
 /// Whether two files already share all their data.
+/// Unknown storage is never shared: such a file is always deduped.
 fn already_shared(a: &Candidate, b: &Candidate) -> bool {
-    a.extents.is_some() && a.extents == b.extents
+    match (&a.storage, &b.storage) {
+        (Storage::Extents(a), Storage::Extents(b)) => a == b,
+        _ => false,
+    }
 }
 
 /// Which file to dedupe the others against: one whose data the most others
@@ -72,14 +77,14 @@ fn choose_source(files: &[Candidate]) -> usize {
     // How many files store their data in each place.
     let mut sharing: HashMap<&Vec<Extent>, usize> = HashMap::new();
     for file in files {
-        if let Some(extents) = &file.extents {
+        if let Storage::Extents(extents) = &file.storage {
             *sharing.entry(extents).or_default() += 1;
         }
     }
     let mut best = 0;
     let mut best_sharing = 0;
     for (i, file) in files.iter().enumerate() {
-        let Some(extents) = &file.extents else {
+        let Storage::Extents(extents) = &file.storage else {
             continue;
         };
         if sharing[extents] > best_sharing {
@@ -224,68 +229,92 @@ fn dedupe_group(
     Ok(())
 }
 
-/// Checks each file is still as it was found, and reads where its data is
-/// stored. Each file is closed again right after, so that a group of
-/// thousands of files doesn't run out of file descriptors.
+/// The files of the group that can be deduped, checked to be still as they
+/// were found, with where their data is stored. Each file is closed again
+/// right after, so that a group of thousands of files doesn't run out of
+/// file descriptors.
 fn check_files(group: &Group, stats: &Stats, fsids: &FsIds) -> Vec<Candidate> {
-    let mut files = Vec::new();
     let mut inodes_seen = HashSet::new();
-    for found in &group.files {
-        let file = match open_nofollow(&found.path) {
-            Ok(file) => file,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                stats.stale(&found.path);
-                continue;
-            }
-            Err(e) => {
-                stats.error(&found.path, e);
-                continue;
-            }
-        };
-        let meta = match file.metadata() {
-            Ok(meta) => meta,
-            Err(e) => {
-                stats.error(&found.path, e);
-                continue;
-            }
-        };
-        if !unchanged(&meta, found) {
+    group
+        .files
+        .iter()
+        .filter_map(|found| check(found, group, &mut inodes_seen, stats, fsids))
+        .collect()
+}
+
+/// Checks one file of a group: None if it is to be left out, because it
+/// changed or went away, can't be deduped, or is a file already seen through
+/// another path. A file left out for an error has it reported.
+fn check(
+    found: &FoundFile,
+    group: &Group,
+    inodes_seen: &mut HashSet<(u64, u64)>,
+    stats: &Stats,
+    fsids: &FsIds,
+) -> Option<Candidate> {
+    // Still there, and not a symlink.
+    let file = match open_nofollow(&found.path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
             stats.stale(&found.path);
-            continue;
+            return None;
         }
-        match fsids.get(meta.dev(), &found.path) {
-            Ok(fsid) if fsid == group.fsid => {}
-            Ok(_) => continue,
-            Err(e) => {
-                stats.error(&found.path, e);
-                continue;
-            }
+        Err(e) => {
+            stats.error(&found.path, e);
+            return None;
         }
-        // A file on a read-only mount can't be deduped. The walk stays out of
-        // directories on such mounts, but a file can be bind mounted
-        // read-only on its own, or its mount made read-only during the run.
-        match sys::is_on_read_only_mount(&file) {
-            Ok(false) => {}
-            Ok(true) => continue,
-            Err(e) => {
-                stats.error(&found.path, e);
-                continue;
-            }
+    };
+    // Its metadata can be read.
+    let meta = match file.metadata() {
+        Ok(meta) => meta,
+        Err(e) => {
+            stats.error(&found.path, e);
+            return None;
         }
-        // Two paths to one inode, through a hard link or two mounts of one
-        // filesystem, are one file.
-        if !inodes_seen.insert((meta.dev(), meta.ino())) {
-            continue;
-        }
-        // Without its extents a file is simply deduped, which is safe.
-        let extents = sys::extent_map(&file).unwrap_or(None);
-        files.push(Candidate {
-            file: found.clone(),
-            dev: meta.dev(),
-            extents,
-        });
+    };
+
+    // Same inode, size and mtime as when it was found and hashed.
+    if !unchanged(&meta, found) {
+        stats.stale(&found.path);
+        return None;
     }
-    files
+
+    // On the group's filesystem, not on something mounted over it since.
+    match fsids.get(meta.dev(), &found.path) {
+        Ok(fsid) if fsid == group.fsid => {}
+        Ok(_) => return None,
+        Err(e) => {
+            stats.error(&found.path, e);
+            return None;
+        }
+    }
+
+    // Not on a read-only mount, such as a file bind mounted read-only alone.
+    match sys::is_on_read_only_mount(&file) {
+        Ok(false) => {}
+        Ok(true) => return None,
+        Err(e) => {
+            stats.error(&found.path, e);
+            return None;
+        }
+    }
+
+    // Not an inode already seen through another path (a hard link or mount).
+    if !inodes_seen.insert((meta.dev(), meta.ino())) {
+        return None;
+    }
+
+    // Where its data is stored: inline can't be shared, unknown is deduped.
+    let storage = match sys::extent_map(&file) {
+        Ok(Storage::Inline) => return None,
+        Ok(storage) => storage,
+        Err(_) => Storage::Unknown,
+    };
+    Some(Candidate {
+        file: found.clone(),
+        dev: meta.dev(),
+        storage,
+    })
 }
 
 /// Opens a file again, if it is still the one that was checked: None if it
@@ -373,13 +402,14 @@ mod tests {
                 mtime_ns: 0,
             },
             dev: 0,
-            extents: physical.map(|physical| {
-                vec![Extent {
+            storage: match physical {
+                Some(physical) => Storage::Extents(vec![Extent {
                     logical: 0,
                     physical,
                     length: 8192,
-                }]
-            }),
+                }]),
+                None => Storage::Unknown,
+            },
         }
     }
 

@@ -826,3 +826,76 @@ fn read_only_snapshots_are_left_alone() {
     }
     assert_holds(&[&x, &y, &snap_x], &data);
 }
+
+/// Turns on zstd compression for the files made in `dir` from now on.
+fn compress(dir: &Path) {
+    support::must(
+        "btrfs",
+        &[
+            "property",
+            "set",
+            dir.to_str().unwrap(),
+            "compression",
+            "zstd",
+        ],
+    );
+}
+
+/// `len` bytes that compress well, from `seed`.
+fn compressible(seed: u64, len: u64) -> Vec<u8> {
+    support::random(seed, len)
+        .into_iter()
+        .map(|b| b & 0x0f)
+        .collect()
+}
+
+#[test]
+fn compressed_extents_cut_by_deduping_are_still_shared() {
+    let fs = Fs::new(Kind::Btrfs);
+    compress(fs.root());
+    // btrfs compresses 128 KiB at a time. Written in two parts, the second
+    // starting 64 KiB short of 16 MiB, one compressed extent of each file
+    // straddles 16 MiB, where deduping in 16 MiB chunks cuts b's reference
+    // to it in two.
+    let data = compressible(61, 17 * MIB);
+    let split = (16 * MIB - 64 * 1024) as usize;
+    let files: Vec<_> = ["a", "b"]
+        .iter()
+        .map(|name| {
+            let path = fs.write(name, &data[..split]);
+            let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+            file.sync_all().unwrap();
+            std::io::Write::write_all(&mut file, &data[split..]).unwrap();
+            file.sync_all().unwrap();
+            path
+        })
+        .collect();
+
+    let first = support::run(&fs.db(), &[fs.root()]);
+    assert_eq!((first.deduped, first.errors), (1, 0), "{first:?}");
+    let second = support::run(&fs.db(), &[fs.root()]);
+    assert_eq!(
+        (second.already_shared, second.deduped),
+        (1, 0),
+        "{second:?}"
+    );
+    assert_holds(&[&files[0], &files[1]], &data);
+}
+
+#[test]
+fn files_stored_inline_are_left_alone() {
+    let fs = Fs::new(Kind::Btrfs);
+    compress(fs.root());
+    // Compressed to under 2 KiB, btrfs keeps a 4 KiB file in its metadata,
+    // where deduping can't share it.
+    let data = support::random(62, 64).repeat(64);
+    let a = fs.write("a", &data);
+    let b = fs.write("b", &data);
+
+    for _ in 0..2 {
+        let counts = support::run(&fs.db(), &[fs.root()]);
+        assert_eq!(counts.hashed + counts.cache_hits, 2, "{counts:?}");
+        assert_eq!((counts.groups, counts.deduped), (0, 0), "{counts:?}");
+    }
+    assert_holds(&[&a, &b], &data);
+}

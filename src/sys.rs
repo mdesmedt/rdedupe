@@ -21,8 +21,9 @@ use linux_raw_sys::general::{
 };
 use linux_raw_sys::ioctl::{
     BTRFS_IOC_FS_INFO, BTRFS_IOC_GET_SUBVOL_INFO, FIDEDUPERANGE, FIEMAP_EXTENT_DATA_ENCRYPTED,
-    FIEMAP_EXTENT_DATA_INLINE, FIEMAP_EXTENT_DATA_TAIL, FIEMAP_EXTENT_DELALLOC, FIEMAP_EXTENT_LAST,
-    FIEMAP_EXTENT_NOT_ALIGNED, FIEMAP_EXTENT_UNKNOWN, FIEMAP_FLAG_SYNC, FS_IOC_FIEMAP,
+    FIEMAP_EXTENT_DATA_INLINE, FIEMAP_EXTENT_DATA_TAIL, FIEMAP_EXTENT_DELALLOC,
+    FIEMAP_EXTENT_ENCODED, FIEMAP_EXTENT_LAST, FIEMAP_EXTENT_NOT_ALIGNED, FIEMAP_EXTENT_UNKNOWN,
+    FIEMAP_FLAG_SYNC, FS_IOC_FIEMAP,
 };
 
 unsafe extern "C" {
@@ -330,17 +331,48 @@ const NO_ADDRESS: u32 = FIEMAP_EXTENT_UNKNOWN
     | FIEMAP_EXTENT_DELALLOC
     | FIEMAP_EXTENT_DATA_ENCRYPTED
     | FIEMAP_EXTENT_NOT_ALIGNED
-    | FIEMAP_EXTENT_DATA_INLINE
     | FIEMAP_EXTENT_DATA_TAIL;
 
-/// Where the file's data is stored, or None if the kernel can't say for
-/// some of it. Two files with the same extents share all their data.
-///
-/// Extents that follow on from each other, in the file and on disk, are
-/// merged into one. That way two files that share the same storage compare
-/// equal even if the filesystem reports it cut up differently for each.
-pub fn extent_map(file: &File) -> io::Result<Option<Vec<Extent>>> {
-    let mut extents: Vec<Extent> = Vec::new();
+/// Where a file's data is stored, as far as FIEMAP can tell.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Storage {
+    /// In these extents. Two files with the same extents share all their
+    /// data.
+    Extents(Vec<Extent>),
+    /// Some of it inline in the filesystem's metadata, as btrfs keeps small
+    /// files. Data there can't be shared: deduping it does nothing.
+    Inline,
+    /// Somewhere the kernel can't say, for some of it.
+    Unknown,
+}
+
+/// Where the file's data is stored. Neighbouring extents are merged, as
+/// [`merge`] says, so that two files sharing the same storage compare equal.
+pub fn extent_map(file: &File) -> io::Result<Storage> {
+    let mut pieces = Vec::new();
+    for e in fiemap(file)? {
+        if e.fe_flags & FIEMAP_EXTENT_DATA_INLINE != 0 {
+            return Ok(Storage::Inline);
+        }
+        if e.fe_flags & NO_ADDRESS != 0 {
+            return Ok(Storage::Unknown);
+        }
+        pieces.push(Piece {
+            extent: Extent {
+                logical: e.fe_logical,
+                physical: e.fe_physical,
+                length: e.fe_length,
+            },
+            encoded: e.fe_flags & FIEMAP_EXTENT_ENCODED != 0,
+        });
+    }
+    Ok(Storage::Extents(merge(&pieces)))
+}
+
+/// Every extent of the file, as FIEMAP reports them, asked for
+/// [`FIEMAP_EXTENTS`] at a time.
+fn fiemap(file: &File) -> io::Result<Vec<FiemapExtent>> {
+    let mut all = Vec::new();
     let mut fiemap: Box<Fiemap> = Box::new(unsafe { zeroed() });
     let mut start = 0;
     loop {
@@ -353,41 +385,107 @@ pub fn extent_map(file: &File) -> io::Result<Option<Vec<Extent>>> {
         if unsafe { ioctl(file.as_raw_fd(), request, (&raw mut *fiemap).cast()) } < 0 {
             return Err(io::Error::last_os_error());
         }
-
         let returned = &fiemap.extents[..fiemap.fm_mapped_extents as usize];
-        if returned.is_empty() {
-            return Ok(Some(extents));
+        all.extend_from_slice(returned);
+        match returned.last() {
+            Some(last) if last.fe_flags & FIEMAP_EXTENT_LAST == 0 => {
+                start = last.fe_logical + last.fe_length;
+            }
+            _ => return Ok(all),
         }
-        for e in returned {
-            if e.fe_flags & NO_ADDRESS != 0 {
-                return Ok(None);
-            }
-            let extent = Extent {
-                logical: e.fe_logical,
-                physical: e.fe_physical,
-                length: e.fe_length,
-            };
-            match extents.last_mut() {
-                Some(last)
-                    if last.logical + last.length == extent.logical
-                        && last.physical + last.length == extent.physical =>
-                {
-                    last.length += extent.length;
-                }
-                _ => extents.push(extent),
-            }
-            if e.fe_flags & FIEMAP_EXTENT_LAST != 0 {
-                return Ok(Some(extents));
-            }
-        }
-        let last = returned.last().unwrap();
-        start = last.fe_logical + last.fe_length;
     }
+}
+
+/// One extent of a file as FIEMAP reports it.
+#[derive(Debug, Clone, Copy)]
+struct Piece {
+    extent: Extent,
+    /// Stored compressed (or otherwise encoded).
+    encoded: bool,
+}
+
+/// Merges extents that follow on from each other into one. A filesystem may
+/// report the same storage cut up differently for two files that share it:
+/// merged, the two compare equal.
+///
+/// Two pieces are merged when the second starts in the file where the first
+/// ends, and either:
+///
+/// - starts on disk where the first ends, or
+/// - both are compressed, at the same address. A compressed extent is
+///   reported at the start of its compressed data, whichever part of it the
+///   file refers to. Deduping in chunks can cut a file's reference to one in
+///   two, and the two halves then show the same address.
+fn merge(pieces: &[Piece]) -> Vec<Extent> {
+    let mut merged: Vec<Extent> = Vec::new();
+    let mut last_encoded = false;
+    for piece in pieces {
+        let next = piece.extent;
+        match merged.last_mut() {
+            Some(last)
+                if last.logical + last.length == next.logical
+                    && (last.physical + last.length == next.physical
+                        || (piece.encoded && last_encoded && last.physical == next.physical)) =>
+            {
+                last.length += next.length;
+            }
+            _ => merged.push(next),
+        }
+        last_encoded = piece.encoded;
+    }
+    merged
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn piece(logical: u64, physical: u64, length: u64, encoded: bool) -> Piece {
+        Piece {
+            extent: Extent {
+                logical,
+                physical,
+                length,
+            },
+            encoded,
+        }
+    }
+
+    fn extent(logical: u64, physical: u64, length: u64) -> Extent {
+        Extent {
+            logical,
+            physical,
+            length,
+        }
+    }
+
+    #[test]
+    fn contiguous_extents_are_merged() {
+        let pieces = [piece(0, 100, 10, false), piece(10, 110, 5, false)];
+        assert_eq!(merge(&pieces), [extent(0, 100, 15)]);
+    }
+
+    #[test]
+    fn extents_apart_on_disk_or_in_the_file_are_not_merged() {
+        let apart_on_disk = [piece(0, 100, 10, false), piece(10, 200, 5, false)];
+        assert_eq!(merge(&apart_on_disk).len(), 2);
+        let apart_in_file = [piece(0, 100, 10, false), piece(20, 110, 5, false)];
+        assert_eq!(merge(&apart_in_file).len(), 2);
+    }
+
+    #[test]
+    fn a_compressed_extent_cut_in_two_is_merged() {
+        let cut = [piece(0, 100, 16, true), piece(16, 100, 16, true)];
+        assert_eq!(merge(&cut), [extent(0, 100, 32)]);
+    }
+
+    #[test]
+    fn only_compressed_halves_at_one_address_are_merged() {
+        let plain = [piece(0, 100, 16, false), piece(16, 100, 16, false)];
+        assert_eq!(merge(&plain).len(), 2);
+        let mixed = [piece(0, 100, 16, false), piece(16, 100, 16, true)];
+        assert_eq!(merge(&mixed).len(), 2);
+    }
 
     #[test]
     fn getfsuuid_request_number() {
