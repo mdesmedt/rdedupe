@@ -485,3 +485,52 @@ fn files_are_left_out_of_the_page_cache() {
         assert_holds(&[&files[3], &files[4]], &small);
     }
 }
+
+/// Unmounts a mount the test made inside an [`Fs`], before the `Fs` itself
+/// is torn down.
+struct Unmount(PathBuf);
+
+impl Drop for Unmount {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("umount").arg(&self.0).status();
+    }
+}
+
+#[test]
+fn read_only_mounts_are_left_alone() {
+    let fs = Fs::new(Kind::Btrfs);
+    let data = support::random(30, MIB);
+    let a = fs.write("rw/a", &data);
+    let b = fs.write("store/b", &data);
+    let c = fs.write("store/c", &data);
+    // As NixOS mounts /nix/store: a read-only bind mount of a directory on
+    // the same filesystem, so with the same device number.
+    let ro = fs.path("ro");
+    fs::create_dir(&ro).unwrap();
+    support::must(
+        "mount",
+        &[
+            "--bind",
+            fs.path("store").to_str().unwrap(),
+            ro.to_str().unwrap(),
+        ],
+    );
+    let _unmount = Unmount(ro.clone());
+    support::must("mount", &["-o", "remount,bind,ro", ro.to_str().unwrap()]);
+    assert_eq!(
+        fs::metadata(&ro).unwrap().dev(),
+        fs::metadata(&a).unwrap().dev(),
+        "fixture: the bind mount has the device number of the rest"
+    );
+
+    // The walk counts store's files but stays out of ro, their read-only view.
+    let counts = support::run(&fs.db(), &[fs.root()]);
+    assert_eq!(counts.files, 3, "{counts:?}");
+    assert_eq!(counts.errors, 0);
+
+    // Given as a directory to walk, ro is skipped without an error.
+    let counts = support::run(&fs.db(), &[&ro]);
+    assert_eq!(counts.files, 0, "{counts:?}");
+    assert_eq!(counts.errors, 0);
+    assert_holds(&[&a, &b, &c], &data);
+}

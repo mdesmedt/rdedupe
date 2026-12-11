@@ -73,6 +73,21 @@ pub fn fs_id(file: &File) -> io::Result<FsId> {
     Ok(FsId(id))
 }
 
+/// `ST_RDONLY` in statfs's `f_flags`, which linux-raw-sys doesn't have.
+const ST_RDONLY: u64 = 1;
+
+/// Whether `path` is on a read-only mount, where nothing can be deduped.
+/// That is a property of the mount, not the filesystem: NixOS, for one,
+/// bind mounts /nix/store read-only from the same filesystem as the rest.
+pub fn is_read_only(path: &Path) -> io::Result<bool> {
+    let file = File::open(path)?;
+    let mut stat: statfs = unsafe { zeroed() };
+    if unsafe { fstatfs(file.as_raw_fd(), &mut stat) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(stat.f_flags as u64 & ST_RDONLY != 0)
+}
+
 /// Whether `dir` is stored on a spinning disk, as the kernel's `rotational`
 /// flag for its block device says. True if any of a btrfs filesystem's
 /// devices spins. None when it can't tell, such as on network filesystems.

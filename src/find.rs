@@ -127,6 +127,10 @@ pub fn find_files(dirs: &[PathBuf], db_path: &Path, stats: &Stats, fsids: &FsIds
         if !meta.is_dir() {
             bail!("{}: not a directory", root.display());
         }
+        if sys::is_read_only(&root)? {
+            stats.warn(format!("{}: read-only, skipped", root.display()));
+            continue;
+        }
         // Each file found is sent here. Sending never has to wait for
         // another thread, as pushing onto a shared Vec would.
         let (sender, received) = mpsc::channel();
@@ -210,7 +214,7 @@ impl Walk<'_> {
     }
 
     /// Whether to walk `dir`: only if it is on the filesystem being walked,
-    /// and wasn't walked already.
+    /// on a mount that isn't read-only, and wasn't walked already.
     fn should_enter(&self, dir: &Path, meta: &Metadata) -> bool {
         let first_visit = self
             .visited
@@ -220,8 +224,14 @@ impl Walk<'_> {
         if !first_visit {
             return false;
         }
-        match self.fsids.get(meta.dev(), dir) {
-            Ok(fsid) => fsid == self.fsid,
+        // A read-only bind mount has the device number of the mount it was
+        // bound from, so it is asked about every directory.
+        let enter = self
+            .fsids
+            .get(meta.dev(), dir)
+            .and_then(|fsid| Ok(fsid == self.fsid && !sys::is_read_only(dir)?));
+        match enter {
+            Ok(enter) => enter,
             Err(e) => {
                 self.stats.error(dir, e);
                 false
