@@ -64,7 +64,7 @@ pub fn check_database<'a>(db: &Db, found: &'a Found, stats: &Stats) -> Result<Ch
         }
         bar.inc(1);
     });
-    bar.finish();
+    report::finish(&bar);
 
     let found_paths: HashSet<&Path> = found.files.iter().map(|file| file.path.as_path()).collect();
     for root in &found.roots {

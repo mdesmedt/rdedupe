@@ -113,7 +113,7 @@ pub fn dedupe(
         }
         bar.inc(1);
     });
-    bar.finish();
+    report::finish(&bar);
     Ok(())
 }
 

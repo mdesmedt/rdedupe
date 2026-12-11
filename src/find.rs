@@ -151,7 +151,7 @@ pub fn find_files(dirs: &[PathBuf], db_path: &Path, stats: &Stats, fsids: &FsIds
         found.files.extend(received.try_iter());
     }
     bar.set_message(report::human(Stats::get(&stats.file_bytes)));
-    bar.finish();
+    report::finish(&bar);
     Ok(found)
 }
 

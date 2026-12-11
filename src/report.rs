@@ -124,41 +124,55 @@ impl Stats {
     }
 }
 
+/// Draws `template` with the line highlighted until [`finish`] is called,
+/// unless the user has asked for no color by setting NO_COLOR. (Progress
+/// bars only show on a terminal, so that needs no checking.)
+fn styled(bar: ProgressBar, template: &str) -> ProgressBar {
+    let color = std::env::var_os("NO_COLOR").is_none();
+    // The prefix switches the highlight on, the end of the line off.
+    let template = if color {
+        format!("{{prefix}}{template}\x1b[0m")
+    } else {
+        template.to_string()
+    };
+    bar.set_style(
+        ProgressStyle::with_template(&template)
+            .unwrap()
+            .progress_chars("=> "),
+    );
+    if color {
+        bar.set_prefix("\x1b[1;34m");
+    }
+    bar
+}
+
+/// Finishes `bar`, and draws its line plain.
+pub fn finish(bar: &ProgressBar) {
+    bar.set_prefix("");
+    bar.finish();
+}
+
 /// A spinner, for a phase whose amount of work isn't known in advance.
 /// Put `{spinner}` last in the template: once finished, the spinner is
 /// drawn as a blank, which at the front would indent the line.
 /// Progress bars only show when stderr is a terminal.
 pub fn spinner(template: &str) -> ProgressBar {
-    let bar = ProgressBar::new_spinner();
-    bar.set_style(ProgressStyle::with_template(template).unwrap());
+    let bar = styled(ProgressBar::new_spinner(), template);
     bar.enable_steady_tick(std::time::Duration::from_millis(100));
     bar
 }
 
 /// A progress bar for `total` bytes.
-pub fn bytes_bar(prefix: &str, total: u64) -> ProgressBar {
-    let template = format!(
-        "{prefix} [{{bar:40}}] {{bytes}}/{{total_bytes}} ({{bytes_per_sec}}, {{eta}} left)"
-    );
-    let bar = ProgressBar::new(total);
-    bar.set_style(
-        ProgressStyle::with_template(&template)
-            .unwrap()
-            .progress_chars("=> "),
-    );
-    bar
+pub fn bytes_bar(name: &str, total: u64) -> ProgressBar {
+    let template =
+        format!("{name} [{{bar:40}}] {{bytes}}/{{total_bytes}} ({{bytes_per_sec}}, {{eta}} left)");
+    styled(ProgressBar::new(total), &template)
 }
 
 /// A progress bar for `total` things, named by `unit`.
-pub fn count_bar(prefix: &str, total: u64, unit: &str) -> ProgressBar {
-    let template = format!("{prefix} [{{bar:40}}] {{pos}}/{{len}} {unit} ({{eta}} left)");
-    let bar = ProgressBar::new(total);
-    bar.set_style(
-        ProgressStyle::with_template(&template)
-            .unwrap()
-            .progress_chars("=> "),
-    );
-    bar
+pub fn count_bar(name: &str, total: u64, unit: &str) -> ProgressBar {
+    let template = format!("{name} [{{bar:40}}] {{pos}}/{{len}} {unit} ({{eta}} left)");
+    styled(ProgressBar::new(total), &template)
 }
 
 /// Whether to color output: only when stdout is a terminal, and the user

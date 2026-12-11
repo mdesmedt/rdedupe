@@ -32,7 +32,7 @@ pub fn hash_files(db: &Db, checked: Checked, stats: &Stats) -> Result<HashSet<Gr
         };
         groups.lock().unwrap().insert(Group::new(file, hash));
     });
-    bar.finish();
+    report::finish(&bar);
 
     db.flush()?;
     Ok(groups.into_inner().unwrap())
