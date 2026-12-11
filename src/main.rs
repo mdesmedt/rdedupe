@@ -32,9 +32,8 @@ struct Args {
     /// Print every file deduped, as `source -> destination (size)`.
     #[arg(short, long)]
     verbose: bool,
-    /// How many files to work on at once. Defaults to one per CPU. On slow
-    /// devices such as hard disks, -j 1 is recommended: reading many files at
-    /// once makes them seek back and forth.
+    /// How many files to work on at once. Defaults to one per CPU, or to 1
+    /// when any DIR is on a hard disk.
     #[arg(short, long, value_name = "N")]
     jobs: Option<NonZeroUsize>,
 }
@@ -43,9 +42,16 @@ fn main() -> ExitCode {
     let args = Args::parse();
     // Every phase runs on rayon's thread pool, which has one thread per CPU
     // unless told otherwise here.
-    if let Some(jobs) = args.jobs {
+    let jobs = args.jobs.map(NonZeroUsize::get).or_else(|| {
+        let spinning = args
+            .dirs
+            .iter()
+            .any(|dir| rdedupe::sys::is_rotational(dir) == Some(true));
+        spinning.then_some(1)
+    });
+    if let Some(jobs) = jobs {
         rayon::ThreadPoolBuilder::new()
-            .num_threads(jobs.get())
+            .num_threads(jobs)
             .build_global()
             .expect("the thread pool is set up once, before anything uses it");
     }

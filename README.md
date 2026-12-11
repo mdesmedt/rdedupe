@@ -7,7 +7,7 @@ File-level deduplication for Linux filesystems **btrfs** and **XFS** that suppor
 - Every file found (of at least 4 KiB) with the same contents on the same filesystem becomes reflinked with `FIDEDUPERANGE`. This might include files outside of the directory given in the current run. The kernel itself compares the files before sharing anything so a wrong hash or a file which changed does not risk your data. Files are never replaced or hard linked and mtimes are left alone.
 - Persistent `sqlite` hash database to avoid having to re-hash unchanged files. Multiple runs, different filesystems, even concurrent runs can all use the same db.
 - Files that already share their storage (seen through FIEMAP) are skipped.
-- By default rdedupe uses all available CPU cores to avoid being bottlenecked by CPU speed. On slower storage devices like HDDs, `-j 1` is recommended to avoid seek time penalties.
+- By default rdedupe uses all CPU cores in parallel. When a directory is on a hard disk it defaults to single-threaded to avoid seek time penalties.
 
 ## Usage
 
@@ -26,7 +26,7 @@ Options:
   -v, --verbose
           Print every file deduped, as `source -> destination (size)`
   -j, --jobs <N>
-          How many files to work on at once. Defaults to one per CPU. On slow devices such as hard disks, -j 1 is recommended: reading many files at once makes them seek back and forth
+          How many files to work on at once. Defaults to one per CPU, or to 1 when any DIR is on a hard disk.
   -h, --help
           Print help
 ```

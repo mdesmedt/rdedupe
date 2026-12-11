@@ -1,11 +1,14 @@
 //! The kernel calls rdedupe needs beyond what std offers: FIDEDUPERANGE,
-//! FIEMAP, the filesystem's identity, and fadvise.
+//! FIEMAP, the filesystem's identity, whether it is on a spinning disk,
+//! and fadvise.
 
 use std::ffi::{c_int, c_ulong, c_void};
 use std::fs::File;
 use std::io;
 use std::mem::{size_of, zeroed};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::io::AsRawFd;
+use std::path::{Path, PathBuf};
 
 use linux_raw_sys::btrfs::btrfs_ioctl_fs_info_args;
 use linux_raw_sys::general::{
@@ -67,6 +70,63 @@ pub fn fs_id(file: &File) -> io::Result<FsId> {
     id[4..8].copy_from_slice(&stat.f_fsid.val[1].to_ne_bytes());
     id[8..16].copy_from_slice(&(stat.f_type as u64).to_ne_bytes());
     Ok(FsId(id))
+}
+
+/// Whether `dir` is stored on a spinning disk, as the kernel's `rotational`
+/// flag for its block device says. True if any of a btrfs filesystem's
+/// devices spins. None when it can't tell, such as on network filesystems.
+pub fn is_rotational(dir: &Path) -> Option<bool> {
+    let file = File::open(dir).ok()?;
+    let mut stat: statfs = unsafe { zeroed() };
+    if unsafe { fstatfs(file.as_raw_fd(), &mut stat) } < 0 {
+        return None;
+    }
+
+    // btrfs gives its files a device number of its own, which isn't a block
+    // device. sysfs lists the real ones under the filesystem's UUID.
+    let devices: Vec<PathBuf> = if stat.f_type as u32 == BTRFS_SUPER_MAGIC {
+        let mut info: btrfs_ioctl_fs_info_args = unsafe { zeroed() };
+        let request = BTRFS_IOC_FS_INFO as c_ulong;
+        if unsafe { ioctl(file.as_raw_fd(), request, (&raw mut info).cast()) } < 0 {
+            return None;
+        }
+        let hex: String = info.fsid.iter().map(|b| format!("{b:02x}")).collect();
+        let uuid = format!(
+            "{}-{}-{}-{}-{}",
+            &hex[0..8],
+            &hex[8..12],
+            &hex[12..16],
+            &hex[16..20],
+            &hex[20..32]
+        );
+        std::fs::read_dir(format!("/sys/fs/btrfs/{uuid}/devices"))
+            .ok()?
+            .map(|entry| entry.map(|e| e.path()))
+            .collect::<io::Result<_>>()
+            .ok()?
+    } else {
+        let dev = file.metadata().ok()?.dev();
+        let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
+        let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
+        if major == 0 {
+            return None;
+        }
+        vec![format!("/sys/dev/block/{major}:{minor}").into()]
+    };
+    if devices.is_empty() {
+        return None;
+    }
+
+    let mut any = false;
+    for device in devices {
+        // A partition has no queue of its own: its disk, one up, does. The
+        // kernel follows the sysfs link before taking the `..`.
+        let flag = std::fs::read_to_string(device.join("queue/rotational"))
+            .or_else(|_| std::fs::read_to_string(device.join("../queue/rotational")))
+            .ok()?;
+        any |= flag.trim() == "1";
+    }
+    Some(any)
 }
 
 /// Tells the kernel the file's cached pages won't be needed again, so that
