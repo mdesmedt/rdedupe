@@ -752,3 +752,77 @@ fn filesystems_that_cant_dedupe_fail_the_run_before_reading_anything() {
     assert_eq!(counts.deduped, 1, "{counts:?}");
     assert!(support::shared(&a, &b));
 }
+
+#[test]
+fn read_only_snapshots_are_left_alone() {
+    let fs = Fs::new(Kind::Btrfs);
+    fs.subvolume("sv");
+    let data = support::random(60, MIB);
+    fs.write("sv/x", &data);
+    fs.snapshot("sv", "snap");
+    let snap_x = fs.path("snap/x");
+    // x is written again, so no longer shares the snapshot's storage, and a
+    // copy of it is reflinked. Two files share the new storage, so it is the
+    // source, and the snapshot's copy the one to dedupe.
+    fs::remove_file(fs.path("sv/x")).unwrap();
+    let x = fs.write("sv/x", &data);
+    let y = fs.path("sv/y");
+    support::must(
+        "cp",
+        &["--reflink=always", x.to_str().unwrap(), y.to_str().unwrap()],
+    );
+    assert!(support::shared(&x, &y), "fixture: y is a reflink of x");
+
+    // While the snapshot is writable, its file is stored like any other.
+    let counts = support::dry_run(&fs.db(), &[fs.root()]);
+    assert_eq!(counts.files, 3, "{counts:?}");
+    assert_eq!(support::rows(&fs.db()), 3);
+
+    support::must(
+        "btrfs",
+        &[
+            "property",
+            "set",
+            "-ts",
+            snap_x.parent().unwrap().to_str().unwrap(),
+            "ro",
+            "true",
+        ],
+    );
+    let counts = support::run(&fs.db(), &[fs.root()]);
+    assert_eq!(counts.files, 2, "the walk stays out of snap: {counts:?}");
+    assert_eq!(counts.errors, 0, "{counts:?}");
+    assert_eq!(counts.pruned, 1, "{counts:?}");
+    assert_eq!(
+        (counts.already_shared, counts.deduped),
+        (1, 0),
+        "{counts:?}"
+    );
+    assert!(!support::shared(&x, &snap_x));
+
+    // Given as a directory to walk, the snapshot is skipped without an
+    // error, even a directory deep inside it.
+    fs.snapshot("sv", "snap2");
+    fs.write("snap2/deep/z", &data);
+    support::must(
+        "btrfs",
+        &[
+            "property",
+            "set",
+            "-ts",
+            fs.path("snap2").to_str().unwrap(),
+            "ro",
+            "true",
+        ],
+    );
+    for dir in [fs.path("snap"), fs.path("snap2/deep")] {
+        let counts = support::run(&fs.db(), &[&dir]);
+        assert_eq!(
+            (counts.files, counts.errors),
+            (0, 0),
+            "{}: {counts:?}",
+            dir.display()
+        );
+    }
+    assert_holds(&[&x, &y, &snap_x], &data);
+}

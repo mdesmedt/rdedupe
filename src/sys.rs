@@ -10,7 +10,9 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
-use linux_raw_sys::btrfs::btrfs_ioctl_fs_info_args;
+use linux_raw_sys::btrfs::{
+    BTRFS_ROOT_SUBVOL_RDONLY, btrfs_ioctl_fs_info_args, btrfs_ioctl_get_subvol_info_args,
+};
 use linux_raw_sys::errno::{EINVAL, ENOTTY, EOPNOTSUPP, EXDEV};
 use linux_raw_sys::general::{
     __IncompleteArrayField, BTRFS_SUPER_MAGIC, FILE_DEDUPE_RANGE_DIFFERS, FILE_DEDUPE_RANGE_SAME,
@@ -18,9 +20,9 @@ use linux_raw_sys::general::{
     file_dedupe_range_info, fsuuid2, statfs,
 };
 use linux_raw_sys::ioctl::{
-    BTRFS_IOC_FS_INFO, FIDEDUPERANGE, FIEMAP_EXTENT_DATA_ENCRYPTED, FIEMAP_EXTENT_DATA_INLINE,
-    FIEMAP_EXTENT_DATA_TAIL, FIEMAP_EXTENT_DELALLOC, FIEMAP_EXTENT_LAST, FIEMAP_EXTENT_NOT_ALIGNED,
-    FIEMAP_EXTENT_UNKNOWN, FIEMAP_FLAG_SYNC, FS_IOC_FIEMAP,
+    BTRFS_IOC_FS_INFO, BTRFS_IOC_GET_SUBVOL_INFO, FIDEDUPERANGE, FIEMAP_EXTENT_DATA_ENCRYPTED,
+    FIEMAP_EXTENT_DATA_INLINE, FIEMAP_EXTENT_DATA_TAIL, FIEMAP_EXTENT_DELALLOC, FIEMAP_EXTENT_LAST,
+    FIEMAP_EXTENT_NOT_ALIGNED, FIEMAP_EXTENT_UNKNOWN, FIEMAP_FLAG_SYNC, FS_IOC_FIEMAP,
 };
 
 unsafe extern "C" {
@@ -91,6 +93,28 @@ pub fn is_on_read_only_mount(file: &File) -> io::Result<bool> {
         return Err(io::Error::last_os_error());
     }
     Ok(stat.f_flags as u64 & ST_RDONLY != 0)
+}
+
+/// Whether `dir` is in a read-only btrfs subvolume, such as a snapshot taken
+/// read-only, as snapper and btrbk take them. Nothing in one can be deduped,
+/// though the mount it is on is writable. False on any other filesystem.
+pub fn is_read_only_subvolume(dir: &Path) -> io::Result<bool> {
+    let file = File::open(dir)?;
+    let mut stat: statfs = unsafe { zeroed() };
+    if unsafe { fstatfs(file.as_raw_fd(), &mut stat) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if stat.f_type as u32 != BTRFS_SUPER_MAGIC {
+        return Ok(false);
+    }
+    // Unlike the subvolume flags ioctl, this one works on any directory in
+    // the subvolume, not only its top one.
+    let mut info: btrfs_ioctl_get_subvol_info_args = unsafe { zeroed() };
+    let request = BTRFS_IOC_GET_SUBVOL_INFO as c_ulong;
+    if unsafe { ioctl(file.as_raw_fd(), request, (&raw mut info).cast()) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(info.flags & BTRFS_ROOT_SUBVOL_RDONLY as u64 != 0)
 }
 
 /// Whether `dir` is stored on a spinning disk, as the kernel's `rotational`

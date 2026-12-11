@@ -123,7 +123,7 @@ fn usable_roots(dirs: &[PathBuf], stats: &Stats) -> Result<Vec<(PathBuf, Metadat
         if !meta.is_dir() {
             bail!("{}: not a directory", root.display());
         }
-        if sys::is_read_only(&root)? {
+        if sys::is_read_only(&root)? || sys::is_read_only_subvolume(&root)? {
             stats.warn(format!("{}: read-only, skipped", root.display()));
             continue;
         }
@@ -238,7 +238,7 @@ impl Walk<'_> {
                 }
             };
             if meta.is_dir() {
-                if self.should_enter(&path, &meta) {
+                if self.should_enter(&path, &meta, dir_dev) {
                     scope.spawn(move |scope| self.walk(scope, path, meta.dev()));
                 }
             } else if meta.is_file() {
@@ -249,9 +249,10 @@ impl Walk<'_> {
         }
     }
 
-    /// Whether to walk `dir`: only if it is on the filesystem being walked,
-    /// on a mount that isn't read-only, and wasn't walked already.
-    fn should_enter(&self, dir: &Path, meta: &Metadata) -> bool {
+    /// Whether to walk `dir`, whose parent is on device `parent_dev`: only if
+    /// it is on the filesystem being walked, on a mount that isn't read-only,
+    /// not in a read-only btrfs subvolume, and wasn't walked already.
+    fn should_enter(&self, dir: &Path, meta: &Metadata, parent_dev: u64) -> bool {
         let first_visit = self
             .visited
             .lock()
@@ -262,10 +263,14 @@ impl Walk<'_> {
         }
         // A read-only bind mount has the device number of the mount it was
         // bound from, so it is asked about every directory.
-        let enter = self
-            .fsids
-            .get(meta.dev(), dir)
-            .and_then(|fsid| Ok(fsid == self.fsid && !sys::is_read_only(dir)?));
+        // Each btrfs subvolume has a device of its own, so a new device is
+        // where one starts, and needs asking about.
+        let new_subvolume = meta.dev() != parent_dev;
+        let enter = self.fsids.get(meta.dev(), dir).and_then(|fsid| {
+            Ok(fsid == self.fsid
+                && !sys::is_read_only(dir)?
+                && !(new_subvolume && sys::is_read_only_subvolume(dir)?))
+        });
         match enter {
             Ok(enter) => enter,
             Err(e) => {
