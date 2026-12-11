@@ -2,6 +2,8 @@
 //! the hashes, and complete the groups for phase 4.
 
 use std::collections::HashSet;
+use std::fs::File;
+use std::io::{self, Read};
 use std::os::unix::fs::MetadataExt;
 use std::sync::Mutex;
 
@@ -54,16 +56,48 @@ fn hash_and_store(db: &Db, file: &FoundFile, stats: &Stats, bar: &ProgressBar) -
     Ok(hash)
 }
 
+/// How much is read at a time.
+const BUFFER: usize = 1 << 20;
+
+/// How much of a file is read before it is dropped from the page cache.
+/// Dropping only at the end would hold all of a 50 GiB file in the cache
+/// until it was hashed, and one such file per job.
+const DROP_EVERY: u64 = 64 << 20;
+
 /// Reads and hashes the whole file. The bar moves along as it is read.
 fn hash_file(file: &FoundFile, bar: &ProgressBar) -> Result<Hash> {
     let mut opened = open_nofollow(&file.path)?;
-    let mut hasher = blake3::Hasher::new();
-    hasher.update_reader(bar.wrap_read(&mut opened))?;
-    sys::drop_cache(&opened);
+    sys::read_once(&opened);
+    let result = hash_reading(&mut opened, bar);
+    sys::drop_cache(&opened, 0, 0);
+    let hasher = result?;
 
     let meta = opened.metadata()?;
     if meta.ino() != file.ino || meta.len() != file.size || mtime_ns(&meta) != file.mtime_ns {
         bail!("changed since it was found");
     }
     Ok(*hasher.finalize().as_bytes())
+}
+
+/// Hashes what's left of `file`, dropping what it has read from the page
+/// cache as it goes.
+fn hash_reading(file: &mut File, bar: &ProgressBar) -> io::Result<blake3::Hasher> {
+    let mut hasher = blake3::Hasher::new();
+    let mut buffer = vec![0; BUFFER];
+    let (mut read, mut dropped) = (0, 0);
+    loop {
+        let n = match file.read(&mut buffer) {
+            Ok(0) => return Ok(hasher),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        hasher.update(&buffer[..n]);
+        bar.inc(n as u64);
+        read += n as u64;
+        if read - dropped >= DROP_EVERY {
+            sys::drop_cache(file, dropped, read - dropped);
+            dropped = read;
+        }
+    }
 }

@@ -22,6 +22,12 @@ use crate::sys::{self, Extent, FsId};
 /// call at 16 MiB.
 const CHUNK: u64 = 16 << 20;
 
+/// A source up to this size stays in the page cache while it's compared
+/// against each of its group's copies, and is dropped once the group is
+/// done. A larger one is dropped a chunk at a time, and read again for each
+/// copy: holding all of it would push out everything else.
+const KEEP_SOURCE: u64 = 64 << 20;
+
 /// A file of a group, as it was when checked against the database.
 struct Candidate {
     entry: Entry,
@@ -162,8 +168,15 @@ fn dedupe_group(
             return Ok(());
         }
     };
+    let source_cache = if group.size <= KEEP_SOURCE {
+        SourceCache::Keep
+    } else {
+        SourceCache::Drop
+    };
+    sys::read_once(&source_file);
     for dest in to_dedupe {
-        match dedupe_file(&source_file, dest, options.dry_run) {
+        let outcome = dedupe_file(&source_file, source_cache, dest, options.dry_run);
+        match outcome {
             Ok(Outcome::Deduped) => {
                 if options.verbose {
                     stats.print(format!(
@@ -188,6 +201,7 @@ fn dedupe_group(
             Err(e) => stats.error(&dest.entry.path, e),
         }
     }
+    sys::drop_cache(&source_file, 0, 0);
     Ok(())
 }
 
@@ -262,20 +276,51 @@ fn reopen(candidate: &Candidate) -> io::Result<Option<File>> {
     }
 }
 
+/// Whether the source of a group stays in the page cache until the group
+/// is done, or is dropped as it is compared.
+#[derive(Clone, Copy)]
+enum SourceCache {
+    Keep,
+    Drop,
+}
+
 /// Makes all of `dest` share `source`'s data.
-fn dedupe_file(source: &File, dest: &Candidate, dry_run: bool) -> io::Result<Outcome> {
+fn dedupe_file(
+    source: &File,
+    source_cache: SourceCache,
+    dest: &Candidate,
+    dry_run: bool,
+) -> io::Result<Outcome> {
     let Some(dest_file) = reopen(dest)? else {
         return Ok(Outcome::Changed);
     };
     if dry_run {
         return Ok(Outcome::Deduped);
     }
-    let size = dest.entry.size;
+    // FIDEDUPERANGE reads both files through the page cache to compare them.
+    sys::read_once(&dest_file);
+    let outcome = dedupe_chunks(source, source_cache, &dest_file, dest.entry.size);
+    sys::drop_cache(&dest_file, 0, 0);
+    outcome
+}
+
+/// Dedupes `dest` against `source` a chunk at a time, dropping what each
+/// chunk read from the page cache.
+fn dedupe_chunks(
+    source: &File,
+    source_cache: SourceCache,
+    dest: &File,
+    size: u64,
+) -> io::Result<Outcome> {
     let mut offset = 0;
     while offset < size {
         let len = CHUNK.min(size - offset);
-        let same = sys::dedupe_range(source, &dest_file, offset, len)?;
-        if !same {
+        let same = sys::dedupe_range(source, dest, offset, len);
+        sys::drop_cache(dest, offset, len);
+        if let SourceCache::Drop = source_cache {
+            sys::drop_cache(source, offset, len);
+        }
+        if !same? {
             return Ok(Outcome::Differs);
         }
         offset += len;

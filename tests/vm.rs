@@ -443,3 +443,45 @@ fn the_database_inside_the_tree_is_left_alone() {
     let counts = support::run(&db, &[fs.root()]);
     assert_eq!(counts.hashed, 0, "{counts:?}");
 }
+
+#[test]
+fn files_are_left_out_of_the_page_cache() {
+    for kind in KINDS {
+        let fs = Fs::new(kind);
+        // Big ones, dropped a chunk at a time, with two copies, so the
+        // source is compared twice; and small ones, whose source stays
+        // cached until its group is done.
+        let big = support::random(30, 80 * MIB + 5);
+        let small = support::random(31, MIB);
+        let files = [
+            fs.write("big/a", &big),
+            fs.write("big/b", &big),
+            fs.write("big/c", &big),
+            fs.write("small/a", &small),
+            fs.write("small/b", &small),
+            fs.write("lonely", &support::random(32, 3 * MIB)),
+        ];
+        for file in &files {
+            support::evict(file);
+        }
+
+        let counts = support::run(&fs.db(), &[fs.root()]);
+        assert_eq!(
+            (counts.hashed, counts.deduped),
+            (6, 3),
+            "{kind:?} {counts:?}"
+        );
+        for file in &files {
+            let cached = support::cached_pages(file);
+            assert_eq!(
+                cached,
+                0,
+                "{kind:?}: {} left in the page cache",
+                file.display()
+            );
+        }
+        assert!(support::shared(&files[0], &files[2]), "{kind:?}");
+        assert_holds(&[&files[0], &files[1], &files[2]], &big);
+        assert_holds(&[&files[3], &files[4]], &small);
+    }
+}

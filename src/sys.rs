@@ -13,7 +13,8 @@ use std::path::{Path, PathBuf};
 use linux_raw_sys::btrfs::btrfs_ioctl_fs_info_args;
 use linux_raw_sys::general::{
     __IncompleteArrayField, BTRFS_SUPER_MAGIC, FILE_DEDUPE_RANGE_DIFFERS, FILE_DEDUPE_RANGE_SAME,
-    POSIX_FADV_DONTNEED, file_dedupe_range, file_dedupe_range_info, fsuuid2, statfs,
+    POSIX_FADV_DONTNEED, POSIX_FADV_NOREUSE, POSIX_FADV_SEQUENTIAL, file_dedupe_range,
+    file_dedupe_range_info, fsuuid2, statfs,
 };
 use linux_raw_sys::ioctl::{
     BTRFS_IOC_FS_INFO, FIDEDUPERANGE, FIEMAP_EXTENT_DATA_ENCRYPTED, FIEMAP_EXTENT_DATA_INLINE,
@@ -129,11 +130,25 @@ pub fn is_rotational(dir: &Path) -> Option<bool> {
     Some(any)
 }
 
-/// Tells the kernel the file's cached pages won't be needed again, so that
-/// hashing a large tree doesn't push everything else out of the page cache.
-pub fn drop_cache(file: &File) {
+/// Tells the kernel the file is about to be read once, start to end: read
+/// ahead further, and don't let its pages push others out of the page cache
+/// (NOREUSE does something since Linux 6.3).
+pub fn read_once(file: &File) {
+    advise(file, 0, 0, POSIX_FADV_SEQUENTIAL);
+    advise(file, 0, 0, POSIX_FADV_NOREUSE);
+}
+
+/// Tells the kernel the file's cached pages from `offset` on, `len` bytes of
+/// them or all if 0, won't be needed again, so that reading a large tree
+/// doesn't push everything else out of the page cache. Dirty pages stay.
+pub fn drop_cache(file: &File, offset: u64, len: u64) {
+    advise(file, offset, len, POSIX_FADV_DONTNEED);
+}
+
+fn advise(file: &File, offset: u64, len: u64, advice: u32) {
     // Only advice: nothing to do if the kernel doesn't take it.
-    unsafe { posix_fadvise(file.as_raw_fd(), 0, 0, POSIX_FADV_DONTNEED as c_int) };
+    let (offset, len) = (offset.min(i64::MAX as u64), len.min(i64::MAX as u64));
+    unsafe { posix_fadvise(file.as_raw_fd(), offset as i64, len as i64, advice as c_int) };
 }
 
 /// `struct file_dedupe_range` followed by the one `file_dedupe_range_info`

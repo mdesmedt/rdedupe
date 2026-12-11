@@ -24,6 +24,60 @@ pub const MIB: u64 = 1 << 20;
 
 unsafe extern "C" {
     fn ioctl(fd: c_int, request: c_ulong, arg: *mut c_void) -> c_int;
+    fn mmap(
+        addr: *mut c_void,
+        len: usize,
+        prot: c_int,
+        flags: c_int,
+        fd: c_int,
+        off: i64,
+    ) -> *mut c_void;
+    fn munmap(addr: *mut c_void, len: usize) -> c_int;
+    fn mincore(addr: *mut c_void, len: usize, vec: *mut u8) -> c_int;
+    fn posix_fadvise(fd: c_int, offset: i64, len: i64, advice: c_int) -> c_int;
+}
+
+const PAGE: u64 = 4096;
+const PROT_READ: c_int = 1;
+const MAP_SHARED: c_int = 1;
+const POSIX_FADV_DONTNEED: c_int = 4;
+
+/// How many of `path`'s pages are in the page cache. Mapping the file to ask
+/// reads nothing into it.
+pub fn cached_pages(path: &Path) -> usize {
+    let file = File::open(path).unwrap();
+    let len = file.metadata().unwrap().len() as usize;
+    assert!(len > 0, "fixture: {} is empty", path.display());
+    let addr = unsafe {
+        mmap(
+            std::ptr::null_mut(),
+            len,
+            PROT_READ,
+            MAP_SHARED,
+            file.as_raw_fd(),
+            0,
+        )
+    };
+    assert_ne!(addr as isize, -1, "mmap {}", path.display());
+    let mut pages = vec![0u8; len.div_ceil(PAGE as usize)];
+    let rc = unsafe { mincore(addr, len, pages.as_mut_ptr()) };
+    unsafe { munmap(addr, len) };
+    assert_eq!(rc, 0, "mincore {}", path.display());
+    pages.iter().filter(|&&p| p & 1 != 0).count()
+}
+
+/// Writes `path` out and drops it from the page cache, as if nothing had
+/// read it since boot.
+pub fn evict(path: &Path) {
+    let file = File::open(path).unwrap();
+    file.sync_all().unwrap();
+    unsafe { posix_fadvise(file.as_raw_fd(), 0, 0, POSIX_FADV_DONTNEED) };
+    assert_eq!(
+        cached_pages(path),
+        0,
+        "fixture: {} stays cached",
+        path.display()
+    );
 }
 
 /// Runs a command, or fails the test with everything it said.
