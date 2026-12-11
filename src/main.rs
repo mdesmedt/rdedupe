@@ -67,13 +67,12 @@ fn main() -> ExitCode {
     let stats = Stats::new(options.verbose);
     let result = rdedupe::run(&options, &stats);
 
-    let counts = stats.snapshot();
-    counts.print_summary(&options);
+    stats.snapshot().print_summary(&options);
+    // Only a run that couldn't go on fails. Files skipped along the way,
+    // such as ones it may not read, were warned about: rdedupe dedupes what
+    // it can.
     if let Err(e) = result {
         eprintln!("rdedupe: {e:#}");
-        return ExitCode::FAILURE;
-    }
-    if counts.errors > 0 {
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS

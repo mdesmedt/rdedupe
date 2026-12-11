@@ -31,7 +31,7 @@ pub fn hash_files(db: &Db, checked: Checked, stats: &Stats) -> Result<Vec<Hashed
         let hash = match hash_and_store(db, &file, stats, &bar) {
             Ok(Some(hash)) => hash,
             Ok(None) => return stats.stale(&file.path),
-            Err(e) => return stats.error(&file.path, e),
+            Err(e) => return stats.warning(&file.path, e),
         };
         hashed.lock().unwrap().push((file, hash));
     });

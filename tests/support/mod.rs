@@ -309,6 +309,11 @@ const FIEMAP_FLAG_SYNC: u32 = 1;
 
 /// The physical bytes `path` occupies, as (logical, physical, length) runs
 /// with contiguous neighbours merged.
+///
+/// Unlike rdedupe's own `sys::merge`, this doesn't merge the two halves of a
+/// compressed extent that deduping in chunks cut in two: both are reported
+/// at the same address. So don't use [`shared`] on compressed files deduped
+/// across a 16 MiB boundary: it says they aren't shared when they are.
 pub fn storage(path: &Path) -> Vec<(u64, u64, u64)> {
     let file = File::open(path).unwrap();
     let mut fm = Box::new(Fiemap {

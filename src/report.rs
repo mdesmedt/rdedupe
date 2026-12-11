@@ -42,8 +42,15 @@ pub struct Counts {
     pub stale: u64,
     /// Files the kernel found to differ from their source after all.
     pub differs: u64,
-    /// Errors reported along the way.
-    pub errors: u64,
+    /// Files whose data is stored inline in the metadata, where it can't be
+    /// shared, left out of phase 4.
+    pub inline: u64,
+    /// Files FIEMAP couldn't say the storage of, deduped whether or not they
+    /// already shared it.
+    pub unknown_storage: u64,
+    /// Files and directories skipped for an error, such as one rdedupe may
+    /// not read. A run is opportunistic: these don't fail it.
+    pub warnings: u64,
 }
 
 /// The counts of a run under way, and the progress bar of the phase it is
@@ -65,7 +72,9 @@ pub struct Stats {
     pub deduped_bytes: AtomicU64,
     pub stale: AtomicU64,
     pub differs: AtomicU64,
-    pub errors: AtomicU64,
+    pub inline: AtomicU64,
+    pub unknown_storage: AtomicU64,
+    pub warnings: AtomicU64,
     /// Whether to report what's only worth knowing with --verbose.
     verbose: bool,
     /// The progress bar shown, if any.
@@ -109,7 +118,9 @@ impl Stats {
             deduped_bytes: Stats::get(&self.deduped_bytes),
             stale: Stats::get(&self.stale),
             differs: Stats::get(&self.differs),
-            errors: Stats::get(&self.errors),
+            inline: Stats::get(&self.inline),
+            unknown_storage: Stats::get(&self.unknown_storage),
+            warnings: Stats::get(&self.warnings),
         }
     }
 
@@ -151,10 +162,11 @@ impl Stats {
         Stats::add(&self.stale, 1);
     }
 
-    /// Reports a problem with one file or directory, and counts it.
-    pub fn error(&self, path: &Path, error: impl Display) {
+    /// Reports a problem with one file or directory, which is skipped, and
+    /// counts it as a warning.
+    pub fn warning(&self, path: &Path, error: impl Display) {
         self.warn(format!("{}: {error}", path.display()));
-        Stats::add(&self.errors, 1);
+        Stats::add(&self.warnings, 1);
     }
 }
 
@@ -286,8 +298,17 @@ impl Counts {
         if self.differs > 0 {
             println!("Found to differ by the kernel: {}", self.differs);
         }
-        if self.errors > 0 {
-            println!("Errors: {}", self.errors);
+        if self.inline > 0 {
+            println!("Stored inline, can't be shared, skipped: {}", self.inline);
+        }
+        if self.unknown_storage > 0 {
+            println!(
+                "Storage unknown to FIEMAP, deduped anyway: {}",
+                self.unknown_storage
+            );
+        }
+        if self.warnings > 0 {
+            println!("Skipped with a warning: {}", self.warnings);
         }
         let verb = if options.dry_run {
             "Would dedupe"

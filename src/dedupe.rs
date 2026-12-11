@@ -134,7 +134,7 @@ pub fn dedupe(
     groups.iter().par_bridge().for_each(|group| {
         if let Err(e) = dedupe_group(group, db, options, stats, fsids) {
             stats.warn(format!("{e:#}"));
-            Stats::add(&stats.errors, 1);
+            Stats::add(&stats.warnings, 1);
         }
         bar.inc(1);
     });
@@ -179,7 +179,7 @@ fn dedupe_group(
             return Ok(());
         }
         Err(e) => {
-            stats.error(&source.file.path, e);
+            stats.warning(&source.file.path, e);
             return Ok(());
         }
     };
@@ -222,7 +222,7 @@ fn dedupe_group(
                 }
             }
             Ok(Outcome::Changed) => stats.stale(&dest.file.path),
-            Err(e) => stats.error(&dest.file.path, e),
+            Err(e) => stats.warning(&dest.file.path, e),
         }
     }
     sys::drop_cache(&source_file, 0, 0);
@@ -260,7 +260,7 @@ fn check(
             return None;
         }
         Err(e) => {
-            stats.error(&found.path, e);
+            stats.warning(&found.path, e);
             return None;
         }
     };
@@ -268,7 +268,7 @@ fn check(
     let meta = match file.metadata() {
         Ok(meta) => meta,
         Err(e) => {
-            stats.error(&found.path, e);
+            stats.warning(&found.path, e);
             return None;
         }
     };
@@ -280,11 +280,11 @@ fn check(
     }
 
     // On the group's filesystem, not on something mounted over it since.
-    match fsids.get(meta.dev(), &found.path) {
+    match fsids.of_file(&file, meta.dev()) {
         Ok(fsid) if fsid == group.fsid => {}
         Ok(_) => return None,
         Err(e) => {
-            stats.error(&found.path, e);
+            stats.warning(&found.path, e);
             return None;
         }
     }
@@ -294,7 +294,7 @@ fn check(
         Ok(false) => {}
         Ok(true) => return None,
         Err(e) => {
-            stats.error(&found.path, e);
+            stats.warning(&found.path, e);
             return None;
         }
     }
@@ -306,10 +306,16 @@ fn check(
 
     // Where its data is stored: inline can't be shared, unknown is deduped.
     let storage = match sys::extent_map(&file) {
-        Ok(Storage::Inline) => return None,
+        Ok(Storage::Inline) => {
+            Stats::add(&stats.inline, 1);
+            return None;
+        }
         Ok(storage) => storage,
         Err(_) => Storage::Unknown,
     };
+    if storage == Storage::Unknown {
+        Stats::add(&stats.unknown_storage, 1);
+    }
     Some(Candidate {
         file: found.clone(),
         dev: meta.dev(),

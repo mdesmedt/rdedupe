@@ -70,14 +70,32 @@ pub fn open_nofollow(path: &Path) -> io::Result<File> {
 pub struct FsIds(Mutex<HashMap<u64, FsId>>);
 
 impl FsIds {
-    /// The filesystem of device `dev`, which `path` is on.
+    /// The filesystem of device `dev`, which `path` was found on. If `path`
+    /// is on another device by now, replaced since, that is an error: the
+    /// filesystem it is on now must not be taken for `dev`'s.
     pub fn get(&self, dev: u64, path: &Path) -> Result<FsId> {
-        if let Some(fsid) = self.0.lock().unwrap().get(&dev) {
-            return Ok(*fsid);
+        if let Some(fsid) = self.cached(dev) {
+            return Ok(fsid);
         }
-        let fsid = sys::fs_id(&File::open(path)?)?;
+        let file = open_nofollow(path)?;
+        if file.metadata()?.dev() != dev {
+            bail!("changed during the run");
+        }
+        self.of_file(&file, dev)
+    }
+
+    /// The filesystem of `file`, which is open on device `dev`.
+    pub fn of_file(&self, file: &File, dev: u64) -> Result<FsId> {
+        if let Some(fsid) = self.cached(dev) {
+            return Ok(fsid);
+        }
+        let fsid = sys::fs_id(file)?;
         self.0.lock().unwrap().insert(dev, fsid);
         Ok(fsid)
+    }
+
+    fn cached(&self, dev: u64) -> Option<FsId> {
+        self.0.lock().unwrap().get(&dev).copied()
     }
 }
 
@@ -213,13 +231,13 @@ impl Walk<'_> {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 return self.stats.note(&dir, "went away during the run, skipped");
             }
-            Err(e) => return self.stats.error(&dir, e),
+            Err(e) => return self.stats.warning(&dir, e),
         };
         for entry in entries {
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(e) => {
-                    self.stats.error(&dir, e);
+                    self.stats.warning(&dir, e);
                     continue;
                 }
             };
@@ -233,7 +251,7 @@ impl Walk<'_> {
                     continue;
                 }
                 Err(e) => {
-                    self.stats.error(&path, e);
+                    self.stats.warning(&path, e);
                     continue;
                 }
             };
@@ -243,7 +261,7 @@ impl Walk<'_> {
                 }
             } else if meta.is_file() {
                 if let Err(e) = self.file(path.clone(), &meta, dir_dev) {
-                    self.stats.error(&path, e);
+                    self.stats.warning(&path, e);
                 }
             }
         }
@@ -274,7 +292,7 @@ impl Walk<'_> {
         match enter {
             Ok(enter) => enter,
             Err(e) => {
-                self.stats.error(dir, e);
+                self.stats.warning(dir, e);
                 false
             }
         }

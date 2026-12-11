@@ -97,7 +97,7 @@ pub fn check_database(db: &Db, found: Found, stats: &Stats) -> Result<Checked> {
                 hashed.lock().unwrap().push((file, hash));
             }
             Ok(None) => to_hash.lock().unwrap().push(file),
-            Err(e) => stats.error(&file.path, e),
+            Err(e) => stats.warning(&file.path, e),
         }
         bar.inc(1);
     };
@@ -112,7 +112,7 @@ pub fn check_database(db: &Db, found: Found, stats: &Stats) -> Result<Checked> {
             });
             if let Err(e) = looked_up {
                 stats.warn(format!("{:#}", e.context("reading the database")));
-                Stats::add(&stats.errors, 1);
+                Stats::add(&stats.warnings, 1);
             }
         });
     report::finish(&bar);

@@ -54,7 +54,7 @@ fn identical_files_are_deduped() {
         assert_eq!(counts.groups, 1);
         assert_eq!(counts.deduped, 2);
         assert_eq!(counts.deduped_bytes, 2 * data.len() as u64);
-        assert_eq!(counts.errors, 0);
+        assert_eq!(counts.warnings, 0);
 
         assert!(support::shared(&a, &b), "{kind:?}: a and b should share");
         assert!(support::shared(&a, &c), "{kind:?}: a and c should share");
@@ -437,7 +437,7 @@ fn runs_at_once_share_a_database() {
                 .collect::<Vec<_>>()
         });
         for counts in &all {
-            assert_eq!(counts.errors, 0, "{kind:?} {counts:?}");
+            assert_eq!(counts.warnings, 0, "{kind:?} {counts:?}");
         }
         assert_eq!(all[0].files, 7, "{kind:?} {:?}", all[0]);
         assert_eq!(all[1].files, 6, "{kind:?} {:?}", all[1]);
@@ -452,7 +452,7 @@ fn runs_at_once_share_a_database() {
             (0, 13),
             "{kind:?} {after:?}"
         );
-        assert_eq!(after.errors, 0, "{kind:?} {after:?}");
+        assert_eq!(after.warnings, 0, "{kind:?} {after:?}");
         assert_eq!(after.pruned, 0, "{kind:?} {after:?}");
         for (file, i) in &files {
             let first = &files[i * 4].0;
@@ -492,7 +492,7 @@ fn odd_names_symlinks_and_hard_links() {
     assert_eq!(counts.hard_links, 1, "{counts:?}");
     assert_eq!(counts.groups, 1);
     assert_eq!(counts.deduped, 1, "a and its hard link are one file");
-    assert_eq!(counts.errors, 0);
+    assert_eq!(counts.warnings, 0);
     assert!(support::shared(&a, &odd));
     assert_holds(&[&a, &odd], &data);
 
@@ -534,7 +534,7 @@ fn hard_links_are_hashed_once() {
     let counts = support::run(&fs.db(), &[fs.root()]);
     assert_eq!(counts.hard_links, 3, "{counts:?}");
     assert_eq!((counts.hashed, counts.cache_hits), (0, 2), "{counts:?}");
-    assert_eq!(counts.errors, 0, "{counts:?}");
+    assert_eq!(counts.warnings, 0, "{counts:?}");
     assert_holds(&[&a, &copy], &data);
 }
 
@@ -654,12 +654,12 @@ fn read_only_mounts_are_left_alone() {
     // The walk counts store's files but stays out of ro, their read-only view.
     let counts = support::run(&fs.db(), &[fs.root()]);
     assert_eq!(counts.files, 3, "{counts:?}");
-    assert_eq!(counts.errors, 0);
+    assert_eq!(counts.warnings, 0);
 
     // Given as a directory to walk, ro is skipped without an error.
     let counts = support::run(&fs.db(), &[&ro]);
     assert_eq!(counts.files, 0, "{counts:?}");
-    assert_eq!(counts.errors, 0);
+    assert_eq!(counts.warnings, 0);
     assert_holds(&[&a, &b, &c], &data);
 }
 
@@ -689,7 +689,7 @@ fn files_known_from_before_a_mount_went_read_only_are_left_alone() {
     // deduped, and is forgotten.
     let counts = support::run(&fs.db(), &[fs.root()]);
     assert_eq!(counts.files, 2, "{counts:?}");
-    assert_eq!(counts.errors, 0, "{counts:?}");
+    assert_eq!(counts.warnings, 0, "{counts:?}");
     assert_eq!(counts.deduped, 1);
     assert_eq!(counts.pruned, 1);
     assert!(support::shared(&a, &a2));
@@ -791,7 +791,7 @@ fn read_only_snapshots_are_left_alone() {
     );
     let counts = support::run(&fs.db(), &[fs.root()]);
     assert_eq!(counts.files, 2, "the walk stays out of snap: {counts:?}");
-    assert_eq!(counts.errors, 0, "{counts:?}");
+    assert_eq!(counts.warnings, 0, "{counts:?}");
     assert_eq!(counts.pruned, 1, "{counts:?}");
     assert_eq!(
         (counts.already_shared, counts.deduped),
@@ -818,7 +818,7 @@ fn read_only_snapshots_are_left_alone() {
     for dir in [fs.path("snap"), fs.path("snap2/deep")] {
         let counts = support::run(&fs.db(), &[&dir]);
         assert_eq!(
-            (counts.files, counts.errors),
+            (counts.files, counts.warnings),
             (0, 0),
             "{}: {counts:?}",
             dir.display()
@@ -872,7 +872,7 @@ fn compressed_extents_cut_by_deduping_are_still_shared() {
         .collect();
 
     let first = support::run(&fs.db(), &[fs.root()]);
-    assert_eq!((first.deduped, first.errors), (1, 0), "{first:?}");
+    assert_eq!((first.deduped, first.warnings), (1, 0), "{first:?}");
     let second = support::run(&fs.db(), &[fs.root()]);
     assert_eq!(
         (second.already_shared, second.deduped),
@@ -896,6 +896,7 @@ fn files_stored_inline_are_left_alone() {
         let counts = support::run(&fs.db(), &[fs.root()]);
         assert_eq!(counts.hashed + counts.cache_hits, 2, "{counts:?}");
         assert_eq!((counts.groups, counts.deduped), (0, 0), "{counts:?}");
+        assert_eq!(counts.inline, 2, "{counts:?}");
     }
     assert_holds(&[&a, &b], &data);
 }
