@@ -4,13 +4,18 @@
 //! A run has four phases:
 //!
 //! 1. [`find`] walks each directory and lists the files in it.
-//! 2. [`check`] looks each file up in the database, which may have an up to
-//!    date hash for it.
-//! 3. [`hash`] hashes the rest, and collects the distinct contents found.
-//! 4. [`dedupe`] gathers, for each of them, every file the database knows
-//!    with that content on the same filesystem, and makes them share one
-//!    copy. The kernel compares the bytes itself before sharing anything, so
-//!    a wrong hash can never corrupt a file.
+//! 2. [`check`] picks out the files with the size of another file on their
+//!    filesystem, as only those can have a copy, and looks each up in the
+//!    database, which may have an up to date hash for it.
+//! 3. [`hash`] hashes the rest of them.
+//! 4. [`dedupe`] gathers the files with the same contents on the same
+//!    filesystem, and makes each group share one copy. The kernel compares
+//!    the bytes itself before sharing anything, so a wrong hash can never
+//!    corrupt a file.
+//!
+//! Only the files found in this run are ever deduped, against each other,
+//! whichever of the directories given they are under. The database is a
+//! cache of their hashes, so that an unchanged file is read only once.
 
 // Clippy would fold nested `if`s into one `if ... && let ...` chain. Nested,
 // they read more plainly.
@@ -48,8 +53,8 @@ pub fn run(options: &Options, stats: &Stats) -> Result<()> {
     let db = Db::open(&options.db)?;
     let fsids = FsIds::default();
     let found = find::find_files(&options.dirs, &options.db, stats, &fsids)?;
-    let checked = check::check_database(&db, &found, stats)?;
-    let groups = dedupe::largest_first(hash::hash_files(&db, checked, stats)?);
-    dedupe::dedupe(&db, &groups, options, stats, &fsids)?;
+    let checked = check::check_database(&db, found, stats)?;
+    let groups = dedupe::groups(hash::hash_files(&db, checked, stats)?);
+    dedupe::dedupe(&groups, options, stats, &fsids)?;
     db.flush()
 }

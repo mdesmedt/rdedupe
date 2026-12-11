@@ -18,7 +18,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use rusqlite::{
-    Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior, params,
+    CachedStatement, Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior,
+    params,
 };
 
 use crate::sys::FsId;
@@ -38,13 +39,13 @@ pub struct Entry {
 }
 
 /// Bumped whenever the schema changes.
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 /// Paths are stored as raw bytes, as Linux has them: they need not be UTF-8.
 /// A file's path is its directory's path joined with its name.
 ///
-/// `files` has no rowid: its key is short, and `files_size` then refers to a
-/// file by that key instead of a rowid, so no third index is needed.
+/// `files` has no rowid: it is only ever looked up by its key, and stored in
+/// that key's order it needs no index of its own for it.
 const SCHEMA: &str = "
 CREATE TABLE filesystems(
     id   INTEGER PRIMARY KEY,
@@ -65,10 +66,11 @@ CREATE TABLE files(
     hash     BLOB NOT NULL,
     PRIMARY KEY (dir, name)
 ) WITHOUT ROWID;
--- Finds the files of one size, to compare hashes. That narrows it down
--- enough: an index on the hash as well would double its size.
-CREATE INDEX files_size ON files(size);
 ";
+
+/// Brings a database of version 2 up to version 3. Version 2 had an index
+/// on size, for finding copies among every file stored.
+const FROM_2: &str = "DROP INDEX files_size;";
 
 /// The columns `read_entry` reads, from `files f` joined to `dirs d` and
 /// `filesystems s`.
@@ -196,6 +198,8 @@ impl Db {
         let version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if version == 0 {
             tx.execute_batch(&format!("{SCHEMA} PRAGMA user_version = {SCHEMA_VERSION};"))?;
+        } else if version == 2 {
+            tx.execute_batch(&format!("{FROM_2} PRAGMA user_version = {SCHEMA_VERSION};"))?;
         } else if version != SCHEMA_VERSION {
             bail!("{}: unknown database version {version}", path.display());
         }
@@ -223,50 +227,22 @@ impl Db {
         Ok(result?)
     }
 
-    /// What is stored for `path`, if anything.
-    pub fn by_path(&self, path: &Path) -> Result<Option<Entry>> {
+    /// Runs `lookups` with a [`Reader`] of its own, for many lookups in a
+    /// row. An error here means no reader could be had: the lookups report
+    /// their own.
+    pub fn with_reader<T>(&self, lookups: impl FnOnce(&mut Reader) -> T) -> Result<T> {
         self.read(|conn| {
-            let (dir, name) = split_path(path);
-            conn.prepare_cached(&format!(
+            let by_path = conn.prepare_cached(&format!(
                 "SELECT {ENTRY_COLUMNS} FROM {ENTRY_TABLES} WHERE d.path = ?1 AND f.name = ?2"
-            ))?
-            .query_row([dir, name], read_entry)
-            .optional()
+            ))?;
+            Ok(lookups(&mut Reader { by_path }))
         })
     }
 
-    /// Every file on filesystem `fsid` with this size and hash.
-    pub fn by_content(&self, fsid: FsId, size: u64, hash: &Hash) -> Result<Vec<Entry>> {
-        self.read(|conn| {
-            conn.prepare_cached(&format!(
-                "SELECT {ENTRY_COLUMNS} FROM {ENTRY_TABLES}
-                 WHERE f.size = ?1 AND f.hash = ?2 AND s.fsid = ?3"
-            ))?
-            .query_map(params![size as i64, hash, fsid.0], read_entry)?
-            .collect()
-        })
-    }
-
-    /// Every (filesystem, size, hash) that more than one file has.
-    ///
-    /// Grouped by hash first so that SQLite sorts the table, which is quick,
-    /// rather than walk `files_size` and look up every file it lists.
-    pub fn duplicated_contents(&self) -> Result<Vec<(FsId, u64, Hash)>> {
-        self.read(|conn| {
-            conn.prepare_cached(
-                "SELECT s.fsid, g.size, g.hash
-                 FROM (SELECT fs, size, hash FROM files
-                       GROUP BY hash, size, fs HAVING count(*) > 1) g
-                 JOIN filesystems s ON s.id = g.fs",
-            )?
-            .query_map([], |row| {
-                let fsid = FsId(row.get(0)?);
-                let size = row.get::<_, i64>(1)? as u64;
-                let hash = row.get(2)?;
-                Ok((fsid, size, hash))
-            })?
-            .collect()
-        })
+    /// What is stored for `path`, if anything. For many paths,
+    /// [`Db::with_reader`] is much quicker.
+    pub fn by_path(&self, path: &Path) -> Result<Option<Entry>> {
+        self.with_reader(|reader| reader.by_path(path))?
     }
 
     /// The paths of every file on filesystem `fsid` below `dir`.
@@ -309,6 +285,27 @@ impl Db {
     fn send(&self, write: Write) {
         // This only fails if the writer thread is gone, which flush() reports.
         let _ = self.writes.as_ref().unwrap().send(write);
+    }
+}
+
+/// Looks files up on one connection, with its statement prepared once.
+///
+/// Handing a statement back to rusqlite's cache clears its bindings, which
+/// makes its next run several times slower, allocating as it goes. Every
+/// allocation takes a lock that all of SQLite's connections share, so
+/// threads that each did one lookup at a time would mostly wait for one
+/// another. Held on to for many lookups, the statement runs them tens of
+/// times faster.
+pub struct Reader<'conn> {
+    by_path: CachedStatement<'conn>,
+}
+
+impl Reader<'_> {
+    /// What is stored for `path`, if anything.
+    pub fn by_path(&mut self, path: &Path) -> Result<Option<Entry>> {
+        let (dir, name) = split_path(path);
+        let entry = self.by_path.query_row([dir, name], read_entry).optional()?;
+        Ok(entry)
     }
 }
 
@@ -473,14 +470,6 @@ mod tests {
             let one = db.by_path(Path::new("/x/one")).unwrap();
             assert_eq!(one, Some(entry("/x/one", 1)));
             assert_eq!(
-                db.by_content(FsId([7; 16]), 8192, &[1; 32]).unwrap().len(),
-                3
-            );
-            assert_eq!(
-                db.by_content(FsId([8; 16]), 8192, &[1; 32]).unwrap().len(),
-                0
-            );
-            assert_eq!(
                 db.paths_under(Path::new("/x"), FsId([7; 16]))
                     .unwrap()
                     .len(),
@@ -547,7 +536,6 @@ mod tests {
             db.by_path(Path::new("/top")).unwrap(),
             Some(entry("/top", 1))
         );
-        assert_eq!(db.duplicated_contents().unwrap(), vec![(fs, 8192, [1; 32])]);
 
         // A directory goes once its last file does.
         let dirs = || {

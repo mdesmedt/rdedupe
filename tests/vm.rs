@@ -149,6 +149,33 @@ fn different_contents_of_one_size_are_left_alone() {
 }
 
 #[test]
+fn files_of_a_unique_size_are_not_hashed() {
+    let fs = Fs::new(Kind::Btrfs);
+    let data = support::random(40, MIB);
+    let a = fs.write("a", &data);
+    let b = fs.write("b", &data);
+    let lone = support::random(41, 2 * MIB);
+    let c = fs.write("c", &lone);
+
+    let counts = support::run(&fs.db(), &[fs.root()]);
+    assert_eq!(counts.files, 3, "{counts:?}");
+    assert_eq!((counts.unique_size, counts.hashed), (1, 2), "{counts:?}");
+    assert_eq!(counts.deduped, 1);
+    assert!(support::shared(&a, &b));
+    assert_eq!(support::rows(&fs.db()), 2, "c is never stored");
+
+    // A copy of c gives it company: both are hashed, and deduped.
+    let d = fs.write("d", &lone);
+    let counts = support::run(&fs.db(), &[fs.root()]);
+    assert_eq!(counts.unique_size, 0, "{counts:?}");
+    assert_eq!((counts.cache_hits, counts.hashed), (2, 2), "{counts:?}");
+    assert_eq!(counts.deduped, 1);
+    assert!(support::shared(&c, &d));
+    assert_holds(&[&a, &b], &data);
+    assert_holds(&[&c, &d], &lone);
+}
+
+#[test]
 fn small_files_are_skipped() {
     let fs = Fs::new(Kind::Btrfs);
     let data = support::random(9, 4000);
@@ -167,9 +194,8 @@ fn hash_then_dedupe(fs: &Fs, between: impl FnOnce()) -> rdedupe::report::Counts 
     let db = Db::open(&fs.db()).unwrap();
     let dirs = [fs.root().to_path_buf()];
     let found = rdedupe::find::find_files(&dirs, &fs.db(), &stats, &fsids).unwrap();
-    let checked = rdedupe::check::check_database(&db, &found, &stats).unwrap();
-    let groups =
-        rdedupe::dedupe::largest_first(rdedupe::hash::hash_files(&db, checked, &stats).unwrap());
+    let checked = rdedupe::check::check_database(&db, found, &stats).unwrap();
+    let groups = rdedupe::dedupe::groups(rdedupe::hash::hash_files(&db, checked, &stats).unwrap());
     between();
     let options = rdedupe::Options {
         db: fs.db(),
@@ -177,7 +203,7 @@ fn hash_then_dedupe(fs: &Fs, between: impl FnOnce()) -> rdedupe::report::Counts 
         dry_run: false,
         verbose: false,
     };
-    rdedupe::dedupe::dedupe(&db, &groups, &options, &stats, &fsids).unwrap();
+    rdedupe::dedupe::dedupe(&groups, &options, &stats, &fsids).unwrap();
     db.flush().unwrap();
     stats.snapshot()
 }
@@ -190,20 +216,23 @@ fn a_hash_collision_is_harmless() {
         let x = fs.write("x", &x_data);
         let y = fs.write("y", &y_data);
 
-        // Make the database claim y has x's contents. Both are in the root.
-        let counts = hash_then_dedupe(&fs, || {
-            let changed = support::sql(&fs.db())
-                .execute(
-                    "UPDATE files SET hash = (
+        // A dry run stores both hashes. Then make the database claim y has
+        // x's contents, for the real run to find. Both are in the root.
+        support::dry_run(&fs.db(), &[fs.root()]);
+        let changed = support::sql(&fs.db())
+            .execute(
+                "UPDATE files SET hash = (
                          SELECT hash FROM files
                          WHERE dir = (SELECT id FROM dirs WHERE path = ?1) AND name = ?2)
                      WHERE dir = (SELECT id FROM dirs WHERE path = ?1) AND name = ?3",
-                    // Names are BLOBs, which never equal a TEXT literal.
-                    [fs.root().as_os_str().as_bytes(), b"x", b"y"],
-                )
-                .unwrap();
-            assert_eq!(changed, 1);
-        });
+                // Names are BLOBs, which never equal a TEXT literal.
+                [fs.root().as_os_str().as_bytes(), b"x", b"y"],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+
+        let counts = support::run(&fs.db(), &[fs.root()]);
+        assert_eq!(counts.cache_hits, 2, "{kind:?} {counts:?}");
         assert_eq!(counts.groups, 1, "{kind:?} {counts:?}");
         assert_eq!(counts.differs, 1);
         assert_eq!(counts.deduped, 0);
@@ -262,8 +291,17 @@ fn other_filesystems_are_neither_crossed_nor_deduped_against() {
     let counts = support::run(&db, &[inner.root()]);
     assert_eq!(counts.files, 1);
     assert_eq!((counts.groups, counts.deduped), (0, 0), "{counts:?}");
-    assert_eq!(support::rows(&db), 2);
-    assert_holds(&[&a, &b], &data);
+
+    // Given together, files of one size on two filesystems are each of a
+    // unique size on their own, and not even hashed.
+    let other = Fs::new(Kind::Btrfs);
+    let c = other.write("c", &data);
+    let counts = support::run(&db, &[outer.root(), other.root()]);
+    assert_eq!(counts.files, 2, "{counts:?}");
+    assert_eq!((counts.unique_size, counts.hashed), (2, 0), "{counts:?}");
+    assert_eq!(counts.deduped, 0);
+    assert_eq!(support::rows(&db), 0);
+    assert_holds(&[&a, &b, &c], &data);
 }
 
 #[test]
@@ -305,23 +343,42 @@ fn deleted_files_are_pruned() {
 }
 
 #[test]
-fn files_known_from_earlier_runs_are_deduped_against() {
+fn the_dirs_given_are_deduped_against_each_other() {
     let fs = Fs::new(Kind::Xfs);
     let data = support::random(19, MIB);
     let a = fs.write("first/a", &data);
     let b = fs.write("second/b", &data);
+    let c = fs.write("third/c", &data);
 
-    let counts = support::run(&fs.db(), &[&fs.path("first")]);
-    assert_eq!((counts.files, counts.deduped), (1, 0), "{counts:?}");
-
-    // Only second is walked, but a is in the database and still there.
-    let counts = support::run(&fs.db(), &[&fs.path("second")]);
-    assert_eq!((counts.files, counts.deduped), (1, 1), "{counts:?}");
+    let counts = support::run(&fs.db(), &[&fs.path("first"), &fs.path("second")]);
+    assert_eq!((counts.files, counts.deduped), (2, 1), "{counts:?}");
     assert!(support::shared(&a, &b));
+    assert!(!support::shared(&a, &c), "third wasn't given");
+    assert_holds(&[&a, &b, &c], &data);
+}
 
-    // Walking second again doesn't prune first's rows.
-    support::run(&fs.db(), &[&fs.path("second")]);
-    assert_eq!(support::rows(&fs.db()), 2);
+#[test]
+fn files_outside_the_dirs_given_are_left_alone() {
+    let fs = Fs::new(Kind::Xfs);
+    let data = support::random(22, MIB);
+    let a = fs.write("first/a", &data);
+    let b = fs.write("second/b", &data);
+    let c = fs.write("second/c", &data);
+
+    // A dry run over both puts a in the database.
+    let counts = support::dry_run(&fs.db(), &[&fs.path("first"), &fs.path("second")]);
+    assert_eq!(counts.hashed, 3, "{counts:?}");
+
+    // Only second is walked: a is in the database and still there, but
+    // left alone.
+    let counts = support::run(&fs.db(), &[&fs.path("second")]);
+    assert_eq!((counts.files, counts.deduped), (2, 1), "{counts:?}");
+    assert!(support::shared(&b, &c));
+    assert!(!support::shared(&a, &b));
+    assert_holds(&[&a, &b, &c], &data);
+
+    // Walking second doesn't prune first's rows.
+    assert_eq!(support::rows(&fs.db()), 3);
 }
 
 #[test]
@@ -468,7 +525,7 @@ fn files_are_left_out_of_the_page_cache() {
         let counts = support::run(&fs.db(), &[fs.root()]);
         assert_eq!(
             (counts.hashed, counts.deduped),
-            (6, 3),
+            (5, 3),
             "{kind:?} {counts:?}"
         );
         for file in &files {
@@ -557,11 +614,13 @@ fn files_known_from_before_a_mount_went_read_only_are_left_alone() {
     let _unmount = Unmount(store.clone());
     support::must("mount", &["-o", "remount,bind,ro", store.to_str().unwrap()]);
 
-    // b is neither the source nor a copy deduped, and is forgotten.
+    // The walk stays out of store, so b is neither the source nor a copy
+    // deduped, and is forgotten.
     let counts = support::run(&fs.db(), &[fs.root()]);
     assert_eq!(counts.files, 2, "{counts:?}");
     assert_eq!(counts.errors, 0, "{counts:?}");
     assert_eq!(counts.deduped, 1);
+    assert_eq!(counts.pruned, 1);
     assert!(support::shared(&a, &a2));
     assert!(!support::shared(&a, &b), "b must be left alone");
     assert_eq!(support::rows(&fs.db()), 2);

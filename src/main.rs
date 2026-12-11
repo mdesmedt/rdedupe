@@ -12,11 +12,13 @@ use rdedupe::report::Stats;
     about = "Deduplicate identical files with FIDEDUPERANGE, keeping their hashes in a database",
     next_line_help = true,
     after_help = "\
-        Every regular file of 4 KiB or more under each DIR is hashed, staying on DIR's \
-        filesystem, unless the database already holds a hash for it with the same size and \
-        modification time. Files the database knows to have the same contents, on the same \
-        filesystem, are then made to share their storage. The kernel compares the files \
-        itself before sharing anything, and no file is ever replaced or hard linked."
+        Every regular file of 4 KiB or more under each DIR is found, staying on DIR's \
+        filesystem. Those with the size of another file found on the same filesystem are \
+        hashed, unless the database already holds a hash for one with the same size and \
+        modification time. Files found with the same contents, on the same filesystem, are \
+        then made to share their storage, whichever DIR they are under. The kernel compares \
+        the files itself before sharing anything, and no file is ever replaced or hard \
+        linked."
 )]
 struct Args {
     /// The hash database, an SQLite file. Created if it doesn't exist.

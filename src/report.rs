@@ -17,13 +17,16 @@ pub struct Counts {
     pub files: u64,
     /// Their total size.
     pub file_bytes: u64,
+    /// Files no other file on their filesystem has the size of, which
+    /// can't have a copy, and are left unhashed.
+    pub unique_size: u64,
     /// Files whose hash came out of the database.
     pub cache_hits: u64,
     /// Files hashed this run.
     pub hashed: u64,
     /// Bytes read to hash them.
     pub hashed_bytes: u64,
-    /// Database rows removed because their file is gone.
+    /// Database rows removed because the walk didn't find their file.
     pub pruned: u64,
     /// Groups of two or more files on one filesystem with the same contents.
     pub groups: u64,
@@ -48,6 +51,7 @@ pub struct Counts {
 pub struct Stats {
     pub files: AtomicU64,
     pub file_bytes: AtomicU64,
+    pub unique_size: AtomicU64,
     pub cache_hits: AtomicU64,
     pub hashed: AtomicU64,
     pub hashed_bytes: AtomicU64,
@@ -90,6 +94,7 @@ impl Stats {
         Counts {
             files: Stats::get(&self.files),
             file_bytes: Stats::get(&self.file_bytes),
+            unique_size: Stats::get(&self.unique_size),
             cache_hits: Stats::get(&self.cache_hits),
             hashed: Stats::get(&self.hashed),
             hashed_bytes: Stats::get(&self.hashed_bytes),
@@ -246,7 +251,12 @@ impl Counts {
     /// Prints the report at the end of a run. What was deduped comes last,
     /// highlighted: it matters most.
     pub fn print_summary(&self, options: &Options) {
-        println!("Scanned {} files ({})", self.files, human(self.file_bytes));
+        println!(
+            "Scanned {} files ({}), skipped for their unique size: {}",
+            self.files,
+            human(self.file_bytes),
+            self.unique_size
+        );
         println!(
             "Database cache hits: {}, hashed: {} ({})",
             self.cache_hits,

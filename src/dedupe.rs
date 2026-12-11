@@ -1,6 +1,6 @@
-//! Phase 4: for each content found, gather every file the database knows
-//! with that content on the same filesystem, and make them share one copy of
-//! it through FIDEDUPERANGE.
+//! Phase 4: gather the files found with the same contents on the same
+//! filesystem, and make each group share one copy of it through
+//! FIDEDUPERANGE.
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
@@ -12,9 +12,9 @@ use anyhow::Result;
 use rayon::prelude::*;
 
 use crate::Options;
-use crate::check::Group;
-use crate::db::{Db, Entry, Hash};
-use crate::find::{FsIds, mtime_ns, open_nofollow};
+use crate::check::Hashed;
+use crate::db::Hash;
+use crate::find::{FoundFile, FsIds, mtime_ns, open_nofollow};
 use crate::report::{self, Stats};
 use crate::sys::{self, Extent, FsId};
 
@@ -28,9 +28,17 @@ const CHUNK: u64 = 16 << 20;
 /// copy: holding all of it would push out everything else.
 const KEEP_SOURCE: u64 = 64 << 20;
 
-/// A file of a group, as it was when checked against the database.
+/// Files with the same contents, on one filesystem: one item of phase 4's
+/// work.
+pub struct Group {
+    pub fsid: FsId,
+    pub size: u64,
+    pub files: Vec<FoundFile>,
+}
+
+/// A file of a group, checked to be still as it was found.
 struct Candidate {
-    entry: Entry,
+    file: FoundFile,
     dev: u64,
     /// Where its data is stored, if FIEMAP could tell.
     extents: Option<Vec<Extent>>,
@@ -45,12 +53,12 @@ enum Outcome {
     Changed,
 }
 
-/// Whether the file is still what the database says it is.
-fn unchanged(meta: &Metadata, entry: &Entry) -> bool {
+/// Whether the file is still as it was found.
+fn unchanged(meta: &Metadata, file: &FoundFile) -> bool {
     meta.is_file()
-        && meta.ino() == entry.ino
-        && meta.len() == entry.size
-        && mtime_ns(meta) == entry.mtime_ns
+        && meta.ino() == file.ino
+        && meta.len() == file.size
+        && mtime_ns(meta) == file.mtime_ns
 }
 
 /// Whether two files already share all their data.
@@ -82,38 +90,37 @@ fn choose_source(files: &[Candidate]) -> usize {
     best
 }
 
-/// The groups, largest files first: phase 4 then frees the most space
-/// soonest, and doesn't end on one large group running alone.
-pub fn largest_first(groups: HashSet<Group>) -> Vec<Group> {
-    let mut groups: Vec<Group> = groups.into_iter().collect();
+/// Gathers the files into groups with the same contents on one filesystem,
+/// and keeps the groups of more than one. Largest files first: phase 4 then
+/// frees the most space soonest, and doesn't end on one large group running
+/// alone.
+pub fn groups(hashed: Vec<Hashed>) -> Vec<Group> {
+    let mut by_content: HashMap<(FsId, u64, Hash), Vec<FoundFile>> = HashMap::new();
+    for (file, hash) in hashed {
+        by_content
+            .entry((file.fsid, file.size, hash))
+            .or_default()
+            .push(file);
+    }
+    let mut groups: Vec<Group> = by_content
+        .into_iter()
+        .filter(|(_, files)| files.len() > 1)
+        .map(|((fsid, size, _), files)| Group { fsid, size, files })
+        .collect();
     groups.sort_unstable_by_key(|group| Reverse(group.size));
     groups
 }
 
 /// Dedupes every group in `groups`, in that order. Under `--dry-run`,
 /// everything but the FIDEDUPERANGE calls themselves is done.
-pub fn dedupe(
-    db: &Db,
-    groups: &[Group],
-    options: &Options,
-    stats: &Stats,
-    fsids: &FsIds,
-) -> Result<()> {
-    // Most contents belong to just one file, and there is nothing to do for
-    // them. Ask the database which have more, all at once.
-    let duplicated: HashSet<(FsId, u64, Hash)> = db.duplicated_contents()?.into_iter().collect();
-    let groups: Vec<&Group> = groups
-        .iter()
-        .filter(|group| duplicated.contains(&(group.fsid, group.size, group.hash)))
-        .collect();
-
+pub fn dedupe(groups: &[Group], options: &Options, stats: &Stats, fsids: &FsIds) -> Result<()> {
     let bar = report::count_bar("Phase 4/4: deduping", groups.len() as u64, "groups");
     stats.show(&bar);
     // par_iter would split the list in halves for threads to take, and so
     // start on the small groups at the back right away. par_bridge hands
     // out the groups one by one, in order.
     groups.iter().par_bridge().for_each(|group| {
-        if let Err(e) = dedupe_group(db, group, options, stats, fsids) {
+        if let Err(e) = dedupe_group(group, options, stats, fsids) {
             stats.warn(format!("{e:#}"));
             Stats::add(&stats.errors, 1);
         }
@@ -123,18 +130,8 @@ pub fn dedupe(
     Ok(())
 }
 
-fn dedupe_group(
-    db: &Db,
-    group: &Group,
-    options: &Options,
-    stats: &Stats,
-    fsids: &FsIds,
-) -> Result<()> {
-    let entries = db.by_content(group.fsid, group.size, &group.hash)?;
-    if entries.len() < 2 {
-        return Ok(());
-    }
-    let files = check_files(db, group, entries, stats, fsids);
+fn dedupe_group(group: &Group, options: &Options, stats: &Stats, fsids: &FsIds) -> Result<()> {
+    let files = check_files(group, stats, fsids);
     if files.len() < 2 {
         return Ok(());
     }
@@ -160,11 +157,11 @@ fn dedupe_group(
     let source_file = match reopen(source) {
         Ok(Some(file)) => file,
         Ok(None) => {
-            stats.stale(&source.entry.path);
+            stats.stale(&source.file.path);
             return Ok(());
         }
         Err(e) => {
-            stats.error(&source.entry.path, e);
+            stats.error(&source.file.path, e);
             return Ok(());
         }
     };
@@ -181,8 +178,8 @@ fn dedupe_group(
                 if options.verbose {
                     stats.print(format!(
                         "{} -> {} ({})",
-                        report::highlighted(source.entry.path.display()),
-                        report::highlighted(dest.entry.path.display()),
+                        report::highlighted(source.file.path.display()),
+                        report::highlighted(dest.file.path.display()),
                         report::human(group.size)
                     ));
                 }
@@ -192,75 +189,64 @@ fn dedupe_group(
             Ok(Outcome::Differs) => {
                 stats.warn(format!(
                     "{}: differs from {} despite the same hash",
-                    dest.entry.path.display(),
-                    source.entry.path.display()
+                    dest.file.path.display(),
+                    source.file.path.display()
                 ));
                 Stats::add(&stats.differs, 1);
             }
-            Ok(Outcome::Changed) => stats.stale(&dest.entry.path),
-            Err(e) => stats.error(&dest.entry.path, e),
+            Ok(Outcome::Changed) => stats.stale(&dest.file.path),
+            Err(e) => stats.error(&dest.file.path, e),
         }
     }
     sys::drop_cache(&source_file, 0, 0);
     Ok(())
 }
 
-/// Checks each file is still what the database says, and reads where its
-/// data is stored. Each file is closed again right after, so that a group of
+/// Checks each file is still as it was found, and reads where its data is
+/// stored. Each file is closed again right after, so that a group of
 /// thousands of files doesn't run out of file descriptors.
-fn check_files(
-    db: &Db,
-    group: &Group,
-    entries: Vec<Entry>,
-    stats: &Stats,
-    fsids: &FsIds,
-) -> Vec<Candidate> {
+fn check_files(group: &Group, stats: &Stats, fsids: &FsIds) -> Vec<Candidate> {
     let mut files = Vec::new();
     let mut inodes_seen = HashSet::new();
-    for entry in entries {
-        let file = match open_nofollow(&entry.path) {
+    for found in &group.files {
+        let file = match open_nofollow(&found.path) {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                db.delete(entry.path);
-                Stats::add(&stats.pruned, 1);
+                stats.stale(&found.path);
                 continue;
             }
             Err(e) => {
-                stats.error(&entry.path, e);
+                stats.error(&found.path, e);
                 continue;
             }
         };
         let meta = match file.metadata() {
             Ok(meta) => meta,
             Err(e) => {
-                stats.error(&entry.path, e);
+                stats.error(&found.path, e);
                 continue;
             }
         };
-        if !unchanged(&meta, &entry) {
-            stats.stale(&entry.path);
+        if !unchanged(&meta, found) {
+            stats.stale(&found.path);
             continue;
         }
-        match fsids.get(meta.dev(), &entry.path) {
+        match fsids.get(meta.dev(), &found.path) {
             Ok(fsid) if fsid == group.fsid => {}
             Ok(_) => continue,
             Err(e) => {
-                stats.error(&entry.path, e);
+                stats.error(&found.path, e);
                 continue;
             }
         }
         // A file on a read-only mount can't be deduped. The walk stays out of
-        // such mounts, but the database may know the file from before it
-        // did, or from a run when the mount was writable. As the walk will
-        // never see it again, its row would never be brought up to date.
+        // directories on such mounts, but a file can be bind mounted
+        // read-only on its own, or its mount made read-only during the run.
         match sys::is_on_read_only_mount(&file) {
             Ok(false) => {}
-            Ok(true) => {
-                db.delete(entry.path);
-                continue;
-            }
+            Ok(true) => continue,
             Err(e) => {
-                stats.error(&entry.path, e);
+                stats.error(&found.path, e);
                 continue;
             }
         }
@@ -272,7 +258,7 @@ fn check_files(
         // Without its extents a file is simply deduped, which is safe.
         let extents = sys::extent_map(&file).unwrap_or(None);
         files.push(Candidate {
-            entry,
+            file: found.clone(),
             dev: meta.dev(),
             extents,
         });
@@ -283,13 +269,13 @@ fn check_files(
 /// Opens a file again, if it is still the one that was checked: None if it
 /// changed or went away since.
 fn reopen(candidate: &Candidate) -> io::Result<Option<File>> {
-    let file = match open_nofollow(&candidate.entry.path) {
+    let file = match open_nofollow(&candidate.file.path) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
     let meta = file.metadata()?;
-    if meta.dev() == candidate.dev && unchanged(&meta, &candidate.entry) {
+    if meta.dev() == candidate.dev && unchanged(&meta, &candidate.file) {
         Ok(Some(file))
     } else {
         Ok(None)
@@ -319,7 +305,7 @@ fn dedupe_file(
     }
     // FIDEDUPERANGE reads both files through the page cache to compare them.
     sys::read_once(&dest_file);
-    let outcome = dedupe_chunks(source, source_cache, &dest_file, dest.entry.size);
+    let outcome = dedupe_chunks(source, source_cache, &dest_file, dest.file.size);
     sys::drop_cache(&dest_file, 0, 0);
     outcome
 }
@@ -351,19 +337,17 @@ fn dedupe_chunks(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sys::FsId;
     use std::path::PathBuf;
 
     /// A file whose data is stored at `physical`, or somewhere unknown.
     fn file(physical: Option<u64>) -> Candidate {
         Candidate {
-            entry: Entry {
+            file: FoundFile {
                 path: PathBuf::new(),
                 fsid: FsId([0; 16]),
                 ino: 0,
                 size: 8192,
                 mtime_ns: 0,
-                hash: [0; 32],
             },
             dev: 0,
             extents: physical.map(|physical| {
