@@ -1,0 +1,71 @@
+use std::num::NonZeroUsize;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::Parser;
+
+use rdedupe::Options;
+use rdedupe::report::Stats;
+
+#[derive(Parser)]
+#[command(
+    about = "Deduplicate identical files with FIDEDUPERANGE, keeping their hashes in a database",
+    next_line_help = true,
+    after_help = "\
+        Every regular file of 4 KiB or more under each DIR is hashed, staying on DIR's \
+        filesystem, unless the database already holds a hash for it with the same size and \
+        modification time. Files the database knows to have the same contents, on the same \
+        filesystem, are then made to share their storage. The kernel compares the files \
+        itself before sharing anything, and no file is ever replaced or hard linked."
+)]
+struct Args {
+    /// The hash database, an SQLite file. Created if it doesn't exist.
+    #[arg(value_name = "DB")]
+    db: PathBuf,
+    /// The directories to deduplicate.
+    #[arg(value_name = "DIR", required = true)]
+    dirs: Vec<PathBuf>,
+    /// Do everything except the deduplication itself: find, hash and update
+    /// the database, and report what would be deduped.
+    #[arg(long)]
+    dry_run: bool,
+    /// Print every file deduped, as `source -> destination (size)`.
+    #[arg(short, long)]
+    verbose: bool,
+    /// How many files to work on at once. Defaults to one per CPU. On slow
+    /// devices such as hard disks, -j 1 is recommended: reading many files at
+    /// once makes them seek back and forth.
+    #[arg(short, long, value_name = "N")]
+    jobs: Option<NonZeroUsize>,
+}
+
+fn main() -> ExitCode {
+    let args = Args::parse();
+    // Every phase runs on rayon's thread pool, which has one thread per CPU
+    // unless told otherwise here.
+    if let Some(jobs) = args.jobs {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(jobs.get())
+            .build_global()
+            .expect("the thread pool is set up once, before anything uses it");
+    }
+    let options = Options {
+        db: args.db,
+        dirs: args.dirs,
+        dry_run: args.dry_run,
+        verbose: args.verbose,
+    };
+    let stats = Stats::default();
+    let result = rdedupe::run(&options, &stats);
+
+    let counts = stats.snapshot();
+    counts.print_summary(&options);
+    if let Err(e) = result {
+        eprintln!("rdedupe: {e:#}");
+        return ExitCode::FAILURE;
+    }
+    if counts.errors > 0 {
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}

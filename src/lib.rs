@@ -1,0 +1,55 @@
+//! rdedupe: file-level deduplication through FIDEDUPERANGE, backed by a
+//! persistent hash database.
+//!
+//! A run has four phases:
+//!
+//! 1. [`find`] walks each directory and lists the files in it.
+//! 2. [`check`] looks each file up in the database, which may have an up to
+//!    date hash for it.
+//! 3. [`hash`] hashes the rest, and collects the distinct contents found.
+//! 4. [`dedupe`] gathers, for each of them, every file the database knows
+//!    with that content on the same filesystem, and makes them share one
+//!    copy. The kernel compares the bytes itself before sharing anything, so
+//!    a wrong hash can never corrupt a file.
+
+// Clippy would fold nested `if`s into one `if ... && let ...` chain. Nested,
+// they read more plainly.
+#![allow(clippy::collapsible_if)]
+
+pub mod check;
+pub mod db;
+pub mod dedupe;
+pub mod find;
+pub mod hash;
+pub mod report;
+pub mod sys;
+
+use std::path::PathBuf;
+
+use anyhow::Result;
+
+use crate::db::Db;
+use crate::find::FsIds;
+use crate::report::Stats;
+
+pub struct Options {
+    /// The hash database.
+    pub db: PathBuf,
+    /// The directories to deduplicate.
+    pub dirs: Vec<PathBuf>,
+    /// Do everything but the FIDEDUPERANGE calls.
+    pub dry_run: bool,
+    /// Print every file deduped.
+    pub verbose: bool,
+}
+
+/// A whole run: the four phases, one after the other.
+pub fn run(options: &Options, stats: &Stats) -> Result<()> {
+    let db = Db::open(&options.db)?;
+    let fsids = FsIds::default();
+    let found = find::find_files(&options.dirs, &options.db, stats, &fsids)?;
+    let checked = check::check_database(&db, &found, stats)?;
+    let worklist = hash::hash_files(&db, checked, stats)?;
+    dedupe::dedupe(&db, &worklist, options, stats, &fsids)?;
+    db.flush()
+}

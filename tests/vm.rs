@@ -1,0 +1,367 @@
+//! End to end tests against real btrfs and xfs filesystems. Every one of them
+//! needs root for mkfs and the loop mount each test builds its filesystem
+//! with, so they are left out of `cargo test`. To run them:
+//!
+//!     ./runvm.sh                      in a throwaway VM, as `nix flake check` does
+//!     cargo test --test vm --no-run   then run the binary it names under sudo
+//!
+//! Whether files share storage is checked with FIEMAP from the test's own
+//! code, and contents are always compared with what was written.
+
+mod support;
+
+use std::collections::HashSet;
+use std::fs;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, symlink};
+use std::path::Path;
+use std::time::{Duration, SystemTime};
+
+use rdedupe::db::Db;
+use rdedupe::find::FsIds;
+use rdedupe::report::Stats;
+use support::{Fs, Kind, MIB};
+
+const KINDS: [Kind; 2] = [Kind::Btrfs, Kind::Xfs];
+
+/// Asserts that each file holds exactly `data`.
+fn assert_holds(files: &[&Path], data: &[u8]) {
+    for file in files {
+        assert!(
+            fs::read(file).unwrap() == data,
+            "{} lost its contents",
+            file.display()
+        );
+    }
+}
+
+#[test]
+fn identical_files_are_deduped() {
+    for kind in KINDS {
+        let fs = Fs::new(kind);
+        let data = support::random(1, 3 * MIB + 123);
+        let a = fs.write("one/a", &data);
+        let b = fs.write("two/b", &data);
+        let c = fs.write("two/deeper/c", &data);
+        let other = fs.write("one/other", &support::random(2, 3 * MIB + 123));
+        let mtimes: Vec<_> = [&a, &b, &c].iter().map(|f| support::mtime(f)).collect();
+        assert!(!support::shared(&a, &b), "fixture: files start out apart");
+
+        let counts = support::run(&fs.db(), &[fs.root()]);
+        assert_eq!(counts.files, 4, "{kind:?} {counts:?}");
+        assert_eq!(counts.hashed, 4);
+        assert_eq!(counts.groups, 1);
+        assert_eq!(counts.deduped, 2);
+        assert_eq!(counts.deduped_bytes, 2 * data.len() as u64);
+        assert_eq!(counts.errors, 0);
+
+        assert!(support::shared(&a, &b), "{kind:?}: a and b should share");
+        assert!(support::shared(&a, &c), "{kind:?}: a and c should share");
+        assert!(!support::shared(&a, &other));
+        assert_holds(&[&a, &b, &c], &data);
+        let after: Vec<_> = [&a, &b, &c].iter().map(|f| support::mtime(f)).collect();
+        assert_eq!(mtimes, after, "{kind:?}: dedupe must leave mtimes alone");
+    }
+}
+
+#[test]
+fn dry_run_shares_nothing_but_fills_the_database() {
+    let fs = Fs::new(Kind::Btrfs);
+    let data = support::random(3, MIB);
+    let a = fs.write("a", &data);
+    let b = fs.write("b", &data);
+
+    let counts = support::dry_run(&fs.db(), &[fs.root()]);
+    assert_eq!((counts.hashed, counts.deduped), (2, 1), "{counts:?}");
+    assert!(!support::shared(&a, &b), "a dry run must not dedupe");
+    assert_eq!(support::rows(&fs.db()), 2);
+
+    // The real run uses the hashes the dry run stored.
+    let counts = support::run(&fs.db(), &[fs.root()]);
+    assert_eq!((counts.hashed, counts.cache_hits), (0, 2), "{counts:?}");
+    assert_eq!(counts.deduped, 1);
+    assert!(support::shared(&a, &b));
+}
+
+#[test]
+fn a_second_run_hashes_and_dedupes_nothing() {
+    for kind in KINDS {
+        let fs = Fs::new(kind);
+        let data = support::random(4, 2 * MIB);
+        let files: Vec<_> = (0..4)
+            .map(|i| fs.write(&format!("d{i}/f"), &data))
+            .collect();
+
+        let first = support::run(&fs.db(), &[fs.root()]);
+        assert_eq!(first.deduped, 3, "{kind:?} {first:?}");
+
+        let second = support::run(&fs.db(), &[fs.root()]);
+        assert_eq!(second.hashed, 0, "{kind:?} {second:?}");
+        assert_eq!(second.cache_hits, 4);
+        assert_eq!(second.groups, 1);
+        assert_eq!(second.already_shared, 3);
+        assert_eq!(second.deduped, 0);
+        let refs: Vec<&Path> = files.iter().map(|f| f.as_path()).collect();
+        assert_holds(&refs, &data);
+    }
+}
+
+#[test]
+fn changed_and_replaced_files_are_rehashed() {
+    let fs = Fs::new(Kind::Btrfs);
+    let data = support::random(5, MIB);
+    let a = fs.write("a", &data);
+    let b = fs.write("b", &data);
+    let c = fs.write("c", &data);
+    support::run(&fs.db(), &[fs.root()]);
+
+    // b gets new contents of the same size, and a new mtime.
+    let new = support::random(6, MIB);
+    support::write(&b, &new);
+    support::set_mtime(&b, SystemTime::now() + Duration::from_secs(10));
+
+    // c is replaced through a rename by a file with its contents and mtime:
+    // only the inode tells them apart.
+    let old_mtime = support::mtime(&c);
+    let tmp = fs.write("c.tmp", &data);
+    support::set_mtime(&tmp, old_mtime);
+    fs::rename(&tmp, &c).unwrap();
+
+    let counts = support::run(&fs.db(), &[fs.root()]);
+    assert_eq!(counts.hashed, 2, "{counts:?}");
+    assert_eq!(counts.cache_hits, 1);
+    assert_eq!(counts.deduped, 1, "the new c is deduped against a again");
+    assert!(support::shared(&a, &c));
+    assert!(!support::shared(&a, &b));
+    assert_holds(&[&a, &c], &data);
+    assert_holds(&[&b], &new);
+}
+
+#[test]
+fn different_contents_of_one_size_are_left_alone() {
+    let fs = Fs::new(Kind::Xfs);
+    let a = fs.write("a", &support::random(7, MIB));
+    let b = fs.write("b", &support::random(8, MIB));
+    let counts = support::run(&fs.db(), &[fs.root()]);
+    assert_eq!((counts.groups, counts.deduped), (0, 0), "{counts:?}");
+    assert!(!support::shared(&a, &b));
+}
+
+#[test]
+fn small_files_are_skipped() {
+    let fs = Fs::new(Kind::Btrfs);
+    let data = support::random(9, 4000);
+    fs.write("a", &data);
+    fs.write("b", &data);
+    let counts = support::run(&fs.db(), &[fs.root()]);
+    assert_eq!((counts.files, counts.deduped), (0, 0), "{counts:?}");
+    assert_eq!(support::rows(&fs.db()), 0);
+}
+
+/// Phases 1 to 3, then `between`, then phase 4: the files or the database
+/// can be changed in between.
+fn hash_then_dedupe(fs: &Fs, between: impl FnOnce()) -> rdedupe::report::Counts {
+    let stats = Stats::default();
+    let fsids = FsIds::default();
+    let db = Db::open(&fs.db()).unwrap();
+    let dirs = [fs.root().to_path_buf()];
+    let found = rdedupe::find::find_files(&dirs, &fs.db(), &stats, &fsids).unwrap();
+    let checked = rdedupe::check::check_database(&db, &found, &stats).unwrap();
+    let worklist = rdedupe::hash::hash_files(&db, checked, &stats).unwrap();
+    between();
+    let options = rdedupe::Options {
+        db: fs.db(),
+        dirs: dirs.to_vec(),
+        dry_run: false,
+        verbose: false,
+    };
+    rdedupe::dedupe::dedupe(&db, &worklist, &options, &stats, &fsids).unwrap();
+    db.flush().unwrap();
+    stats.snapshot()
+}
+
+#[test]
+fn a_hash_collision_is_harmless() {
+    for kind in KINDS {
+        let fs = Fs::new(kind);
+        let (x_data, y_data) = (support::random(10, MIB), support::random(11, MIB));
+        let x = fs.write("x", &x_data);
+        let y = fs.write("y", &y_data);
+
+        // Make the database claim y has x's contents.
+        let counts = hash_then_dedupe(&fs, || {
+            let changed = support::sql(&fs.db())
+                .execute(
+                    "UPDATE files SET hash = (SELECT hash FROM files WHERE path = ?1)
+                     WHERE path = ?2",
+                    [x.as_os_str().as_bytes(), y.as_os_str().as_bytes()],
+                )
+                .unwrap();
+            assert_eq!(changed, 1);
+        });
+        assert_eq!(counts.groups, 1, "{kind:?} {counts:?}");
+        assert_eq!(counts.differs, 1);
+        assert_eq!(counts.deduped, 0);
+        assert!(!support::shared(&x, &y));
+        assert_holds(&[&x], &x_data);
+        assert_holds(&[&y], &y_data);
+    }
+}
+
+#[test]
+fn files_changed_between_the_phases_are_left_alone() {
+    let fs = Fs::new(Kind::Btrfs);
+    let data = support::random(12, MIB);
+    let a = fs.write("a", &data);
+    let b = fs.write("b", &data);
+    let c = fs.write("c", &data);
+    let (new_b, new_c) = (support::random(13, MIB), support::random(14, MIB));
+
+    let counts = hash_then_dedupe(&fs, || {
+        // b changes, and its mtime says so.
+        support::write(&b, &new_b);
+        support::set_mtime(&b, SystemTime::now() + Duration::from_secs(10));
+        // c changes behind an unchanged mtime: only the kernel can tell.
+        let mtime = support::mtime(&c);
+        support::write(&c, &new_c);
+        support::set_mtime(&c, mtime);
+    });
+    assert_eq!(counts.stale, 1, "{counts:?}");
+    assert_eq!(counts.differs, 1);
+    assert_eq!(counts.deduped, 0);
+    assert_holds(&[&a], &data);
+    assert_holds(&[&b], &new_b);
+    assert_holds(&[&c], &new_c);
+}
+
+#[test]
+fn other_filesystems_are_neither_crossed_nor_deduped_against() {
+    let outer = Fs::new(Kind::Btrfs);
+    let data = support::random(15, MIB);
+    let a = outer.write("a", &data);
+    let inner = Fs::at(Kind::Xfs, &outer.path("inner"));
+    let b = inner.write("b", &data);
+    let db = outer.db();
+
+    let counts = support::run(&db, &[outer.root()]);
+    assert_eq!(
+        counts.files, 1,
+        "the walk must stay out of inner: {counts:?}"
+    );
+
+    let counts = support::run(&db, &[outer.root(), inner.root()]);
+    assert_eq!(
+        counts.files, 1,
+        "inner lies under outer, so is not walked again"
+    );
+    let counts = support::run(&db, &[inner.root()]);
+    assert_eq!(counts.files, 1);
+    assert_eq!((counts.groups, counts.deduped), (0, 0), "{counts:?}");
+    assert_eq!(support::rows(&db), 2);
+    assert_holds(&[&a, &b], &data);
+}
+
+#[test]
+fn btrfs_subvolumes_are_deduped_against_each_other() {
+    let fs = Fs::new(Kind::Btrfs);
+    fs.subvolume("sv1");
+    fs.subvolume("sv2");
+    let data = support::random(16, 2 * MIB);
+    let a = fs.write("sv1/a", &data);
+    let b = fs.write("sv2/nested/b", &data);
+    assert_ne!(
+        fs::metadata(&a).unwrap().dev(),
+        fs::metadata(&b).unwrap().dev(),
+        "fixture: subvolumes have devices of their own"
+    );
+
+    let counts = support::run(&fs.db(), &[fs.root()]);
+    assert_eq!(counts.files, 2, "{counts:?}");
+    assert_eq!(counts.deduped, 1);
+    assert!(support::shared(&a, &b));
+    assert_holds(&[&a, &b], &data);
+}
+
+#[test]
+fn deleted_files_are_pruned() {
+    let fs = Fs::new(Kind::Btrfs);
+    let data = support::random(17, MIB);
+    fs.write("keep/a", &data);
+    let b = fs.write("gone/b", &data);
+    let c = fs.write("gone/c", &support::random(18, MIB));
+    support::run(&fs.db(), &[fs.root()]);
+    assert_eq!(support::rows(&fs.db()), 3);
+
+    fs::remove_file(&b).unwrap();
+    fs::remove_file(&c).unwrap();
+    let counts = support::run(&fs.db(), &[fs.root()]);
+    assert_eq!(counts.pruned, 2, "{counts:?}");
+    assert_eq!(support::rows(&fs.db()), 1);
+}
+
+#[test]
+fn files_known_from_earlier_runs_are_deduped_against() {
+    let fs = Fs::new(Kind::Xfs);
+    let data = support::random(19, MIB);
+    let a = fs.write("first/a", &data);
+    let b = fs.write("second/b", &data);
+
+    let counts = support::run(&fs.db(), &[&fs.path("first")]);
+    assert_eq!((counts.files, counts.deduped), (1, 0), "{counts:?}");
+
+    // Only second is walked, but a is in the database and still there.
+    let counts = support::run(&fs.db(), &[&fs.path("second")]);
+    assert_eq!((counts.files, counts.deduped), (1, 1), "{counts:?}");
+    assert!(support::shared(&a, &b));
+
+    // Walking second again doesn't prune first's rows.
+    support::run(&fs.db(), &[&fs.path("second")]);
+    assert_eq!(support::rows(&fs.db()), 2);
+}
+
+#[test]
+fn odd_names_symlinks_and_hard_links() {
+    let fs = Fs::new(Kind::Btrfs);
+    let data = support::random(20, MIB);
+    let a = fs.write("a", &data);
+    // Not UTF-8, with a newline in it.
+    let odd = fs
+        .root()
+        .join(std::ffi::OsStr::from_bytes(b"caf\xe9 \n name"));
+    support::write(&odd, &data);
+    fs::hard_link(&a, fs.path("a-link")).unwrap();
+    symlink(&a, fs.path("a-symlink")).unwrap();
+    fs::create_dir(fs.path("dir")).unwrap();
+    symlink(fs.root(), fs.path("dir/loop")).unwrap();
+
+    let counts = support::run(&fs.db(), &[fs.root()]);
+    // a, its hard link and the odd name; symlinks are never followed.
+    assert_eq!(counts.files, 3, "{counts:?}");
+    assert_eq!(counts.groups, 1);
+    assert_eq!(counts.deduped, 1, "a and its hard link are one file");
+    assert_eq!(counts.errors, 0);
+    assert!(support::shared(&a, &odd));
+    assert_holds(&[&a, &odd], &data);
+
+    let paths: HashSet<Vec<u8>> = support::sql(&fs.db())
+        .prepare("SELECT path FROM files")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert!(paths.contains(odd.as_os_str().as_bytes()));
+}
+
+#[test]
+fn the_database_inside_the_tree_is_left_alone() {
+    let fs = Fs::new(Kind::Btrfs);
+    let data = support::random(21, MIB);
+    fs.write("a", &data);
+    fs.write("b", &data);
+    let db = fs.path("hashes.sqlite");
+    let counts = support::run(&db, &[fs.root()]);
+    assert_eq!(counts.files, 2, "{counts:?}");
+    let counts = support::run(&db, &[fs.root()]);
+    assert_eq!(counts.hashed, 0, "{counts:?}");
+}

@@ -1,0 +1,26 @@
+# cargo-deny configuration. Run with `cargo deny check`.
+
+[graph]
+# rdedupe only builds for Linux, so leave out Windows-only dependencies.
+targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+
+[advisories]
+# Defaults: deny vulnerabilities and unmaintained crates from RustSec.
+
+[licenses]
+# Permissive licenses compatible with rdedupe's MIT license.
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "Unicode-3.0",
+  "CC0-1.0",
+  "Zlib",
+]
+
+[bans]
+multiple-versions = "warn"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

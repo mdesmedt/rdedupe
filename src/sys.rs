@@ -1,0 +1,238 @@
+//! The kernel calls rdedupe needs beyond what std offers: FIDEDUPERANGE,
+//! FIEMAP, the filesystem's identity, and fadvise.
+
+use std::ffi::{c_int, c_ulong, c_void};
+use std::fs::File;
+use std::io;
+use std::mem::{size_of, zeroed};
+use std::os::unix::io::AsRawFd;
+
+use linux_raw_sys::btrfs::btrfs_ioctl_fs_info_args;
+use linux_raw_sys::general::{
+    __IncompleteArrayField, BTRFS_SUPER_MAGIC, FILE_DEDUPE_RANGE_DIFFERS, FILE_DEDUPE_RANGE_SAME,
+    POSIX_FADV_DONTNEED, file_dedupe_range, file_dedupe_range_info, fsuuid2, statfs,
+};
+use linux_raw_sys::ioctl::{
+    BTRFS_IOC_FS_INFO, FIDEDUPERANGE, FIEMAP_EXTENT_DATA_ENCRYPTED, FIEMAP_EXTENT_DATA_INLINE,
+    FIEMAP_EXTENT_DATA_TAIL, FIEMAP_EXTENT_DELALLOC, FIEMAP_EXTENT_LAST, FIEMAP_EXTENT_NOT_ALIGNED,
+    FIEMAP_EXTENT_UNKNOWN, FIEMAP_FLAG_SYNC, FS_IOC_FIEMAP,
+};
+
+unsafe extern "C" {
+    fn ioctl(fd: c_int, request: c_ulong, arg: *mut c_void) -> c_int;
+    fn fstatfs(fd: c_int, buf: *mut statfs) -> c_int;
+    fn posix_fadvise(fd: c_int, offset: i64, len: i64, advice: c_int) -> c_int;
+}
+
+/// `_IOR(0x15, 0, struct fsuuid2)`, which linux-raw-sys doesn't have.
+const FS_IOC_GETFSUUID: c_ulong = 0x8011_1500;
+
+/// Identifies one filesystem. FIDEDUPERANGE works between any two files on
+/// the same filesystem, across mounts and btrfs subvolumes. Stays the same
+/// across mounts and reboots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FsId(pub [u8; 16]);
+
+/// Which filesystem `file` is on.
+pub fn fs_id(file: &File) -> io::Result<FsId> {
+    let fd = file.as_raw_fd();
+    let mut stat: statfs = unsafe { zeroed() };
+    if unsafe { fstatfs(fd, &mut stat) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    // btrfs: ask it for its UUID directly. The generic ways below would give
+    // each subvolume an identity of its own.
+    if stat.f_type as u32 == BTRFS_SUPER_MAGIC {
+        let mut info: btrfs_ioctl_fs_info_args = unsafe { zeroed() };
+        if unsafe { ioctl(fd, BTRFS_IOC_FS_INFO as c_ulong, (&raw mut info).cast()) } == 0 {
+            return Ok(FsId(info.fsid));
+        }
+    }
+
+    // Most other filesystems have a UUID, and the kernel will tell. An all
+    // zero one would make different filesystems look the same.
+    let mut uuid: fsuuid2 = unsafe { zeroed() };
+    if unsafe { ioctl(fd, FS_IOC_GETFSUUID, (&raw mut uuid).cast()) } == 0
+        && uuid.len == 16
+        && uuid.uuid != [0; 16]
+    {
+        return Ok(FsId(uuid.uuid));
+    }
+
+    // Otherwise, the filesystem id statfs gives, plus the filesystem type so
+    // it can't be mistaken for a UUID.
+    let mut id = [0u8; 16];
+    id[0..4].copy_from_slice(&stat.f_fsid.val[0].to_ne_bytes());
+    id[4..8].copy_from_slice(&stat.f_fsid.val[1].to_ne_bytes());
+    id[8..16].copy_from_slice(&(stat.f_type as u64).to_ne_bytes());
+    Ok(FsId(id))
+}
+
+/// Tells the kernel the file's cached pages won't be needed again, so that
+/// hashing a large tree doesn't push everything else out of the page cache.
+pub fn drop_cache(file: &File) {
+    // Only advice: nothing to do if the kernel doesn't take it.
+    unsafe { posix_fadvise(file.as_raw_fd(), 0, 0, POSIX_FADV_DONTNEED as c_int) };
+}
+
+/// `struct file_dedupe_range` followed by the one `file_dedupe_range_info`
+/// it has room for, as the kernel expects them laid out.
+#[repr(C)]
+struct DedupeRange {
+    range: file_dedupe_range,
+    info: file_dedupe_range_info,
+}
+
+// No padding may sit between the two.
+const _: () = assert!(
+    size_of::<DedupeRange>()
+        == size_of::<file_dedupe_range>() + size_of::<file_dedupe_range_info>()
+);
+
+/// Makes `len` bytes of `dest` at `offset` share `source`'s storage at the
+/// same offset, if both hold the same bytes there. The kernel compares them
+/// itself, with both files locked. Returns false if they differ, in which
+/// case nothing was changed.
+pub fn dedupe_range(source: &File, dest: &File, offset: u64, len: u64) -> io::Result<bool> {
+    let mut args = DedupeRange {
+        range: file_dedupe_range {
+            src_offset: offset,
+            src_length: len,
+            dest_count: 1,
+            reserved1: 0,
+            reserved2: 0,
+            info: __IncompleteArrayField::new(),
+        },
+        info: file_dedupe_range_info {
+            dest_fd: dest.as_raw_fd() as i64,
+            dest_offset: offset,
+            bytes_deduped: 0,
+            status: 0,
+            reserved: 0,
+        },
+    };
+    let request = FIDEDUPERANGE as c_ulong;
+    if unsafe { ioctl(source.as_raw_fd(), request, (&raw mut args).cast()) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    // The call succeeds even when deduping into `dest` failed: that failure
+    // is in the status, as a negative errno.
+    let status = args.info.status;
+    if status == FILE_DEDUPE_RANGE_SAME as i32 {
+        Ok(true)
+    } else if status == FILE_DEDUPE_RANGE_DIFFERS as i32 {
+        Ok(false)
+    } else if status < 0 {
+        Err(io::Error::from_raw_os_error(-status))
+    } else {
+        Err(io::Error::other(format!("dedupe returned status {status}")))
+    }
+}
+
+/// A stretch of a file's data, and where it is stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Extent {
+    pub logical: u64,
+    pub physical: u64,
+    pub length: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FiemapExtent {
+    fe_logical: u64,
+    fe_physical: u64,
+    fe_length: u64,
+    fe_reserved64: [u64; 2],
+    fe_flags: u32,
+    fe_reserved: [u32; 3],
+}
+
+/// `struct fiemap`, with room for this many extents per call.
+const FIEMAP_EXTENTS: usize = 128;
+
+#[repr(C)]
+struct Fiemap {
+    fm_start: u64,
+    fm_length: u64,
+    fm_flags: u32,
+    fm_mapped_extents: u32,
+    fm_extent_count: u32,
+    fm_reserved: u32,
+    extents: [FiemapExtent; FIEMAP_EXTENTS],
+}
+
+/// Extents whose physical address says nothing about where the data is.
+const NO_ADDRESS: u32 = FIEMAP_EXTENT_UNKNOWN
+    | FIEMAP_EXTENT_DELALLOC
+    | FIEMAP_EXTENT_DATA_ENCRYPTED
+    | FIEMAP_EXTENT_NOT_ALIGNED
+    | FIEMAP_EXTENT_DATA_INLINE
+    | FIEMAP_EXTENT_DATA_TAIL;
+
+/// Where the file's data is stored, or None if the kernel can't say for
+/// some of it. Two files with the same extents share all their data.
+///
+/// Extents that follow on from each other, in the file and on disk, are
+/// merged into one. That way two files that share the same storage compare
+/// equal even if the filesystem reports it cut up differently for each.
+pub fn extent_map(file: &File) -> io::Result<Option<Vec<Extent>>> {
+    let mut extents: Vec<Extent> = Vec::new();
+    let mut fiemap: Box<Fiemap> = Box::new(unsafe { zeroed() });
+    let mut start = 0;
+    loop {
+        // Ask for the extents from `start` to the end of the file.
+        fiemap.fm_start = start;
+        fiemap.fm_length = u64::MAX - start;
+        fiemap.fm_flags = FIEMAP_FLAG_SYNC;
+        fiemap.fm_extent_count = FIEMAP_EXTENTS as u32;
+        let request = FS_IOC_FIEMAP as c_ulong;
+        if unsafe { ioctl(file.as_raw_fd(), request, (&raw mut *fiemap).cast()) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        let returned = &fiemap.extents[..fiemap.fm_mapped_extents as usize];
+        if returned.is_empty() {
+            return Ok(Some(extents));
+        }
+        for e in returned {
+            if e.fe_flags & NO_ADDRESS != 0 {
+                return Ok(None);
+            }
+            let extent = Extent {
+                logical: e.fe_logical,
+                physical: e.fe_physical,
+                length: e.fe_length,
+            };
+            match extents.last_mut() {
+                Some(last)
+                    if last.logical + last.length == extent.logical
+                        && last.physical + last.length == extent.physical =>
+                {
+                    last.length += extent.length;
+                }
+                _ => extents.push(extent),
+            }
+            if e.fe_flags & FIEMAP_EXTENT_LAST != 0 {
+                return Ok(Some(extents));
+            }
+        }
+        let last = returned.last().unwrap();
+        start = last.fe_logical + last.fe_length;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn getfsuuid_request_number() {
+        let read = 2 << 30;
+        let size = (size_of::<fsuuid2>() as c_ulong) << 16;
+        let kind = 0x15 << 8;
+        assert_eq!(FS_IOC_GETFSUUID, read | size | kind);
+    }
+}
