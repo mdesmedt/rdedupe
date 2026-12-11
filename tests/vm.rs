@@ -626,3 +626,58 @@ fn files_known_from_before_a_mount_went_read_only_are_left_alone() {
     assert_eq!(support::rows(&fs.db()), 2);
     assert_holds(&[&a, &a2, &b], &data);
 }
+
+#[test]
+fn filesystems_that_cant_dedupe_fail_the_run_before_reading_anything() {
+    for kind in KINDS {
+        let fs = Fs::new(kind);
+        let supported = rdedupe::sys::supports_dedupe(fs.root());
+        assert_eq!(supported, Some(true), "{kind:?}");
+    }
+    for kind in [Kind::Ext4, Kind::XfsNoReflink] {
+        let fs = Fs::new(kind);
+        let supported = rdedupe::sys::supports_dedupe(fs.root());
+        assert_eq!(supported, Some(false), "{kind:?}");
+    }
+
+    let good = Fs::new(Kind::Btrfs);
+    let data = support::random(40, MIB);
+    let a = good.write("a", &data);
+    let b = good.write("b", &data);
+    for kind in [Kind::Ext4, Kind::XfsNoReflink] {
+        let bad = Fs::new(kind);
+        let c = bad.write("c", &data);
+        let d = bad.write("d", &data);
+        let db = bad.db();
+        for dry_run in [false, true] {
+            // With a good filesystem given first, still nothing is done.
+            let (counts, error) = support::failed_run(&db, &[good.root(), bad.root()], dry_run);
+            assert!(error.contains("can't deduplicate"), "{kind:?}: {error}");
+            assert_eq!(counts.files, 0, "{kind:?}: nothing walked: {counts:?}");
+            assert_eq!(support::rows(&db), 0, "{kind:?}");
+        }
+        // The probe leaves nothing behind.
+        let mut names: Vec<_> = fs::read_dir(bad.root())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        assert!(
+            names
+                .iter()
+                .all(|n| n == "c" || n == "d" || n == "lost+found"),
+            "{kind:?}: {names:?}"
+        );
+        assert!(!support::shared(&c, &d));
+        assert_holds(&[&c, &d], &data);
+    }
+    assert!(
+        !support::shared(&a, &b),
+        "the good filesystem is left alone too"
+    );
+
+    // On its own, the good one still dedupes.
+    let counts = support::run(&good.db(), &[good.root()]);
+    assert_eq!(counts.deduped, 1, "{counts:?}");
+    assert!(support::shared(&a, &b));
+}

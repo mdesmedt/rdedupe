@@ -37,10 +37,12 @@ pkgs.testers.runNixOSTest {
       vmtest
       pkgs.btrfs-progs
       pkgs.xfsprogs
+      pkgs.e2fsprogs
     ];
     boot.supportedFilesystems = [
       "btrfs"
       "xfs"
+      "ext4"
     ];
     # Each test's filesystems live in a tmpfs, so they are spent from this.
     virtualisation.memorySize = 4096;

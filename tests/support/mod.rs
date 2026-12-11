@@ -99,6 +99,10 @@ pub fn must(program: &str, args: &[&str]) {
 pub enum Kind {
     Btrfs,
     Xfs,
+    /// XFS made without reflink support, so it can't dedupe.
+    XfsNoReflink,
+    /// Can't dedupe.
+    Ext4,
 }
 
 /// A throwaway filesystem in a tmpfs of its own, unmounted and removed when
@@ -160,6 +164,17 @@ impl Fs {
                     &["-q", "-m", "reflink=1", img.to_str().unwrap()],
                 );
                 "xfs"
+            }
+            Kind::XfsNoReflink => {
+                must(
+                    "mkfs.xfs",
+                    &["-q", "-m", "reflink=0", img.to_str().unwrap()],
+                );
+                "xfs"
+            }
+            Kind::Ext4 => {
+                must("mkfs.ext4", &["-q", img.to_str().unwrap()]);
+                "ext4"
             }
         };
         // The type is given, not guessed: a loop device just freed by another
@@ -326,6 +341,14 @@ pub fn run(db: &Path, dirs: &[&Path]) -> Counts {
     let stats = Stats::default();
     rdedupe::run(&options(db, dirs, false), &stats).expect("rdedupe run");
     stats.snapshot()
+}
+
+/// A whole run that fails, and its error.
+pub fn failed_run(db: &Path, dirs: &[&Path], dry_run: bool) -> (Counts, String) {
+    let stats = Stats::default();
+    let result = rdedupe::run(&options(db, dirs, dry_run), &stats);
+    let error = result.expect_err("the run must fail");
+    (stats.snapshot(), format!("{error:#}"))
 }
 
 /// A run under --dry-run.

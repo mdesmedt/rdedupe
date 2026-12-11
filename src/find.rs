@@ -109,6 +109,38 @@ pub fn roots(dirs: &[PathBuf]) -> Result<Vec<PathBuf>> {
     Ok(kept)
 }
 
+/// The directories to walk, as [`roots`] gives them, each with its metadata.
+/// A directory on a read-only mount is skipped. A directory on a filesystem
+/// that can't dedupe fails the run: that is found out here, before any file
+/// is read, rather than after hashing them all, at each file's first dedupe.
+fn usable_roots(dirs: &[PathBuf], stats: &Stats) -> Result<Vec<(PathBuf, Metadata)>> {
+    let mut usable = Vec::new();
+    for root in roots(dirs)? {
+        let meta = fs::metadata(&root)?;
+        if !meta.is_dir() {
+            bail!("{}: not a directory", root.display());
+        }
+        if sys::is_read_only(&root)? {
+            stats.warn(format!("{}: read-only, skipped", root.display()));
+            continue;
+        }
+        match sys::supports_dedupe(&root) {
+            Some(true) => {}
+            Some(false) => bail!(
+                "{}: its filesystem can't deduplicate files (btrfs, or XFS with reflink, can)",
+                root.display()
+            ),
+            // Left to each file's dedupe to report, if it comes to that.
+            None => stats.note(
+                &root,
+                "can't tell whether its filesystem can deduplicate files",
+            ),
+        }
+        usable.push((root, meta));
+    }
+    Ok(usable)
+}
+
 /// Walks each of `dirs`, staying on its filesystem, and lists the files
 /// found. `db_path` is the database, which is left out.
 pub fn find_files(dirs: &[PathBuf], db_path: &Path, stats: &Stats, fsids: &FsIds) -> Result<Found> {
@@ -122,15 +154,7 @@ pub fn find_files(dirs: &[PathBuf], db_path: &Path, stats: &Stats, fsids: &FsIds
         roots: Vec::new(),
         files: Vec::new(),
     };
-    for root in roots(dirs)? {
-        let meta = fs::metadata(&root)?;
-        if !meta.is_dir() {
-            bail!("{}: not a directory", root.display());
-        }
-        if sys::is_read_only(&root)? {
-            stats.warn(format!("{}: read-only, skipped", root.display()));
-            continue;
-        }
+    for (root, meta) in usable_roots(dirs, stats)? {
         // Each file found is sent here. Sending never has to wait for
         // another thread, as pushing onto a shared Vec would.
         let (sender, received) = mpsc::channel();
