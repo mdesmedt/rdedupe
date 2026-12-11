@@ -14,7 +14,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{
+    Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior, params,
+};
 
 use crate::sys::FsId;
 
@@ -108,19 +110,49 @@ fn open_connection(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
+/// Switches the database to WAL mode, which it then keeps. The switch needs
+/// the database to itself, and SQLite doesn't wait for that the way it waits
+/// for a write lock, so this does: another run may be making the same switch
+/// on a new database right now. Once one has, the switch is a no-op for the
+/// rest, so a single retry is usually all it takes.
+fn enable_wal(conn: &Connection) -> Result<()> {
+    let set_wal = || conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0));
+    let mut wait = Duration::from_millis(10);
+    let mut mode: rusqlite::Result<String> = set_wal();
+    for _ in 0..4 {
+        match &mode {
+            Err(e) if e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) => {
+                std::thread::sleep(wait);
+                wait *= 2;
+                mode = set_wal();
+            }
+            _ => break,
+        }
+    }
+    let mode = mode?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        bail!("the database can't use WAL mode, it stays in {mode} mode");
+    }
+    Ok(())
+}
+
 impl Db {
     /// Opens the database at `path`, creating it if it doesn't exist yet.
     pub fn open(path: &Path) -> Result<Db> {
         let conn = open_connection(path).with_context(|| path.display().to_string())?;
-        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
-        let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        enable_wal(&conn)?;
+        conn.execute_batch("PRAGMA synchronous = NORMAL;")?;
+        // Other runs may be opening the same new database right now. Taking
+        // the write lock before looking at the version means only one of
+        // them creates the schema; the rest wait, then find it there.
+        let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
+        let version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if version == 0 {
-            conn.execute_batch(&format!(
-                "BEGIN; {SCHEMA} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
-            ))?;
+            tx.execute_batch(&format!("{SCHEMA} PRAGMA user_version = {SCHEMA_VERSION};"))?;
         } else if version != SCHEMA_VERSION {
             bail!("{}: unknown database version {version}", path.display());
         }
+        tx.commit()?;
 
         let (writes, received) = mpsc::channel();
         let writer = std::thread::spawn(move || write_loop(conn, received));
@@ -367,5 +399,43 @@ mod tests {
         let db = Db::open(&path).unwrap();
         assert!(db.by_path(Path::new("/y/three")).unwrap().is_some());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Separate runs may share one database, and may all start at once on
+    /// one that doesn't exist yet: each must open it and write to it.
+    #[test]
+    fn many_open_a_new_database_at_once() {
+        const OPENERS: usize = 8;
+        for round in 0..5 {
+            let dir = std::env::temp_dir().join(format!(
+                "rdedupe-unit-concurrent-{}-{round}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("db.sqlite");
+            let start = std::sync::Barrier::new(OPENERS);
+            std::thread::scope(|s| {
+                for i in 0..OPENERS {
+                    let (path, start) = (&path, &start);
+                    s.spawn(move || {
+                        start.wait();
+                        let db = Db::open(path).unwrap();
+                        for j in 0..100 {
+                            db.upsert(entry(&format!("/{i}/{j}"), i as u8));
+                        }
+                        db.flush().unwrap();
+                        assert!(db.by_path(Path::new(&format!("/{i}/0"))).unwrap().is_some());
+                    });
+                }
+            });
+            let db = Db::open(&path).unwrap();
+            for i in 0..OPENERS {
+                let below = db.paths_under(Path::new(&format!("/{i}")), FsId([7; 16]));
+                assert_eq!(below.unwrap().len(), 100);
+            }
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

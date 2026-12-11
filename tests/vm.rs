@@ -321,6 +321,76 @@ fn files_known_from_earlier_runs_are_deduped_against() {
 }
 
 #[test]
+fn runs_at_once_share_a_database() {
+    for kind in KINDS {
+        let fs = Fs::new(kind);
+        let contents: Vec<_> = (0..3).map(|i| support::random(30 + i, MIB)).collect();
+        let mut files = Vec::new();
+        for (i, data) in contents.iter().enumerate() {
+            for j in 0..4 {
+                let dir = if j % 2 == 0 { "one" } else { "two" };
+                files.push((fs.write(&format!("{dir}/{i}-{j}"), data), i));
+            }
+        }
+        let unique = fs.write("one/unique", &support::random(39, MIB));
+
+        // Three runs start together on a database none of them has made yet:
+        // two on trees of their own, one on both at once.
+        let (one, two) = (fs.path("one"), fs.path("two"));
+        let dirs: [&[&Path]; 3] = [&[&one], &[&two], &[fs.root()]];
+        let start = std::sync::Barrier::new(dirs.len());
+        let all = std::thread::scope(|s| {
+            let runs: Vec<_> = dirs
+                .iter()
+                .map(|dirs| {
+                    let start = &start;
+                    let db = fs.db();
+                    s.spawn(move || {
+                        start.wait();
+                        support::run(&db, dirs)
+                    })
+                })
+                .collect();
+            runs.into_iter()
+                .map(|r| r.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        for counts in &all {
+            assert_eq!(counts.errors, 0, "{kind:?} {counts:?}");
+        }
+        assert_eq!(all[0].files, 7, "{kind:?} {:?}", all[0]);
+        assert_eq!(all[1].files, 6, "{kind:?} {:?}", all[1]);
+        assert_eq!(all[2].files, 13, "{kind:?} {:?}", all[2]);
+        assert_eq!(support::rows(&fs.db()), 13);
+
+        // Every hash made it into the database, and with them a run after the
+        // fact finds everything shared or shares what the races left over.
+        let after = support::run(&fs.db(), &[fs.root()]);
+        assert_eq!(
+            (after.hashed, after.cache_hits),
+            (0, 13),
+            "{kind:?} {after:?}"
+        );
+        assert_eq!(after.errors, 0, "{kind:?} {after:?}");
+        assert_eq!(after.pruned, 0, "{kind:?} {after:?}");
+        for (file, i) in &files {
+            let first = &files[i * 4].0;
+            assert_holds(&[file], &contents[*i]);
+            if file != first {
+                assert!(
+                    support::shared(first, file),
+                    "{kind:?}: {} and {} should share",
+                    first.display(),
+                    file.display()
+                );
+            }
+        }
+        assert!(!support::shared(&files[0].0, &unique));
+        assert_holds(&[&unique], &support::random(39, MIB));
+    }
+}
+
+#[test]
 fn odd_names_symlinks_and_hard_links() {
     let fs = Fs::new(Kind::Btrfs);
     let data = support::random(20, MIB);
