@@ -534,3 +534,36 @@ fn read_only_mounts_are_left_alone() {
     assert_eq!(counts.errors, 0);
     assert_holds(&[&a, &b, &c], &data);
 }
+
+#[test]
+fn files_known_from_before_a_mount_went_read_only_are_left_alone() {
+    let fs = Fs::new(Kind::Btrfs);
+    let data = support::random(31, MIB);
+    let a = fs.write("rw/a", &data);
+    let a2 = fs.write("rw/a2", &data);
+    let store = fs.path("store");
+    let b = fs.write("store/b", &data);
+
+    // A dry run while store is writable puts b in the database.
+    let counts = support::dry_run(&fs.db(), &[fs.root()]);
+    assert_eq!(counts.files, 3, "{counts:?}");
+    assert_eq!(support::rows(&fs.db()), 3);
+
+    // Then store becomes read-only, as NixOS mounts /nix/store.
+    support::must(
+        "mount",
+        &["--bind", store.to_str().unwrap(), store.to_str().unwrap()],
+    );
+    let _unmount = Unmount(store.clone());
+    support::must("mount", &["-o", "remount,bind,ro", store.to_str().unwrap()]);
+
+    // b is neither the source nor a copy deduped, and is forgotten.
+    let counts = support::run(&fs.db(), &[fs.root()]);
+    assert_eq!(counts.files, 2, "{counts:?}");
+    assert_eq!(counts.errors, 0, "{counts:?}");
+    assert_eq!(counts.deduped, 1);
+    assert!(support::shared(&a, &a2));
+    assert!(!support::shared(&a, &b), "b must be left alone");
+    assert_eq!(support::rows(&fs.db()), 2);
+    assert_holds(&[&a, &a2, &b], &data);
+}

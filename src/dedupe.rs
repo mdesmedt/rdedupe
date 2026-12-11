@@ -249,6 +249,21 @@ fn check_files(
                 continue;
             }
         }
+        // A file on a read-only mount can't be deduped. The walk stays out of
+        // such mounts, but the database may know the file from before it
+        // did, or from a run when the mount was writable. As the walk will
+        // never see it again, its row would never be brought up to date.
+        match sys::is_on_read_only_mount(&file) {
+            Ok(false) => {}
+            Ok(true) => {
+                db.delete(entry.path);
+                continue;
+            }
+            Err(e) => {
+                stats.error(&entry.path, e);
+                continue;
+            }
+        }
         // Two paths to one inode, through a hard link or two mounts of one
         // filesystem, are one file.
         if !inodes_seen.insert((meta.dev(), meta.ino())) {

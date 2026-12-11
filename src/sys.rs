@@ -80,7 +80,11 @@ const ST_RDONLY: u64 = 1;
 /// That is a property of the mount, not the filesystem: NixOS, for one,
 /// bind mounts /nix/store read-only from the same filesystem as the rest.
 pub fn is_read_only(path: &Path) -> io::Result<bool> {
-    let file = File::open(path)?;
+    is_on_read_only_mount(&File::open(path)?)
+}
+
+/// Whether `file` is on a read-only mount: see [`is_read_only`].
+pub fn is_on_read_only_mount(file: &File) -> io::Result<bool> {
     let mut stat: statfs = unsafe { zeroed() };
     if unsafe { fstatfs(file.as_raw_fd(), &mut stat) } < 0 {
         return Err(io::Error::last_os_error());
