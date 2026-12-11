@@ -469,6 +469,7 @@ fn odd_names_symlinks_and_hard_links() {
     let counts = support::run(&fs.db(), &[fs.root()]);
     // a, its hard link and the odd name; symlinks are never followed.
     assert_eq!(counts.files, 3, "{counts:?}");
+    assert_eq!(counts.hard_links, 1, "{counts:?}");
     assert_eq!(counts.groups, 1);
     assert_eq!(counts.deduped, 1, "a and its hard link are one file");
     assert_eq!(counts.errors, 0);
@@ -486,6 +487,56 @@ fn odd_names_symlinks_and_hard_links() {
         .map(Result::unwrap)
         .collect();
     assert!(paths.contains(&odd));
+    assert!(paths.contains(&a));
+    assert!(!paths.contains(&fs.path("a-link")), "one path per file");
+}
+
+#[test]
+fn hard_links_are_hashed_once() {
+    let fs = Fs::new(Kind::Btrfs);
+    let data = support::random(50, MIB);
+    let a = fs.write("a", &data);
+    for link in ["b-link", "c-link"] {
+        fs::hard_link(&a, fs.path(link)).unwrap();
+    }
+    let copy = fs.write("copy", &data);
+
+    let counts = support::run(&fs.db(), &[fs.root()]);
+    assert_eq!((counts.files, counts.hard_links), (4, 2), "{counts:?}");
+    assert_eq!(counts.hashed, 2, "a once, and its copy: {counts:?}");
+    assert_eq!(counts.deduped, 1, "{counts:?}");
+    assert!(support::shared(&a, &copy));
+    assert_eq!(support::rows(&fs.db()), 2);
+
+    // A new link, as a backup made with hard links adds: nothing to read.
+    fs::create_dir(fs.path("snapshot")).unwrap();
+    fs::hard_link(&a, fs.path("snapshot/a")).unwrap();
+    let counts = support::run(&fs.db(), &[fs.root()]);
+    assert_eq!(counts.hard_links, 3, "{counts:?}");
+    assert_eq!((counts.hashed, counts.cache_hits), (0, 2), "{counts:?}");
+    assert_eq!(counts.errors, 0, "{counts:?}");
+    assert_holds(&[&a, &copy], &data);
+}
+
+#[test]
+fn a_snapshot_of_a_file_is_not_a_hard_link_to_it() {
+    let fs = Fs::new(Kind::Btrfs);
+    fs.subvolume("sv");
+    let data = support::random(51, MIB);
+    let a = fs.write("sv/a", &data);
+    fs.snapshot("sv", "snap");
+    let b = fs.path("snap/a");
+    assert_eq!(
+        fs::metadata(&a).unwrap().ino(),
+        fs::metadata(&b).unwrap().ino(),
+        "fixture: the snapshot's copy has the inode number of the original"
+    );
+
+    let counts = support::run(&fs.db(), &[fs.root()]);
+    assert_eq!((counts.files, counts.hard_links), (2, 0), "{counts:?}");
+    assert_eq!(counts.hashed, 2, "{counts:?}");
+    assert_eq!(counts.already_shared, 1, "{counts:?}");
+    assert_holds(&[&a, &b], &data);
 }
 
 #[test]

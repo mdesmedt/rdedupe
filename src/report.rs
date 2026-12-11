@@ -17,6 +17,8 @@ pub struct Counts {
     pub files: u64,
     /// Their total size.
     pub file_bytes: u64,
+    /// Paths left out as hard links to a file found through another path.
+    pub hard_links: u64,
     /// Files no other file on their filesystem has the size of, which
     /// can't have a copy, and are left unhashed.
     pub unique_size: u64,
@@ -51,6 +53,7 @@ pub struct Counts {
 pub struct Stats {
     pub files: AtomicU64,
     pub file_bytes: AtomicU64,
+    pub hard_links: AtomicU64,
     pub unique_size: AtomicU64,
     pub cache_hits: AtomicU64,
     pub hashed: AtomicU64,
@@ -94,6 +97,7 @@ impl Stats {
         Counts {
             files: Stats::get(&self.files),
             file_bytes: Stats::get(&self.file_bytes),
+            hard_links: Stats::get(&self.hard_links),
             unique_size: Stats::get(&self.unique_size),
             cache_hits: Stats::get(&self.cache_hits),
             hashed: Stats::get(&self.hashed),
@@ -267,6 +271,12 @@ impl Counts {
             "Groups of identical files: {}, files already shared: {}",
             self.groups, self.already_shared
         );
+        if self.hard_links > 0 {
+            println!(
+                "Hard links to a file already found, skipped: {}",
+                self.hard_links
+            );
+        }
         if self.pruned > 0 {
             println!("Removed from the database: {}", self.pruned);
         }

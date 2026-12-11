@@ -30,6 +30,9 @@ pub const MIN_SIZE: u64 = 4096;
 pub struct FoundFile {
     pub path: PathBuf,
     pub fsid: FsId,
+    /// The device it is on. Together with `ino` it names the file: on btrfs
+    /// each subvolume has a device of its own, and numbers its inodes anew.
+    pub dev: u64,
     pub ino: u64,
     pub size: u64,
     pub mtime_ns: i64,
@@ -293,6 +296,7 @@ impl Walk<'_> {
         let file = FoundFile {
             path,
             fsid: self.fsid,
+            dev: meta.dev(),
             ino: meta.ino(),
             size: meta.len(),
             mtime_ns: mtime_ns(meta),

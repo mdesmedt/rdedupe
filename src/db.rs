@@ -85,7 +85,7 @@ const BATCH_TIME: Duration = Duration::from_secs(1);
 const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 
 enum Write {
-    Upsert(Entry),
+    InsertOrUpdate(Entry),
     Delete(PathBuf),
     /// Replies once everything sent before it is committed: `true` if all of
     /// it was written.
@@ -263,8 +263,8 @@ impl Db {
     }
 
     /// Stores `entry`, replacing whatever was stored for its path.
-    pub fn upsert(&self, entry: Entry) {
-        self.send(Write::Upsert(entry));
+    pub fn insert_or_update(&self, entry: Entry) {
+        self.send(Write::InsertOrUpdate(entry));
     }
 
     /// Forgets the file at `path`.
@@ -363,7 +363,7 @@ fn write_batch(conn: &mut Connection, batch: &[Write]) -> rusqlite::Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     for write in batch {
         match write {
-            Write::Upsert(e) => {
+            Write::InsertOrUpdate(e) => {
                 let (dir, name) = split_path(&e.path);
                 let dir = id_of(&tx, "dirs", "path", dir)?;
                 let fs = id_of(&tx, "filesystems", "fsid", &e.fsid.0)?;
@@ -462,9 +462,9 @@ mod tests {
         let path = dir.join("db.sqlite");
         {
             let db = Db::open(&path).unwrap();
-            db.upsert(entry("/x/one", 1));
-            db.upsert(entry("/x/two", 1));
-            db.upsert(entry("/y/three", 1));
+            db.insert_or_update(entry("/x/one", 1));
+            db.insert_or_update(entry("/x/two", 1));
+            db.insert_or_update(entry("/y/three", 1));
             db.flush().unwrap();
 
             let one = db.by_path(Path::new("/x/one")).unwrap();
@@ -476,7 +476,7 @@ mod tests {
                 2
             );
 
-            db.upsert(entry("/x/one", 2));
+            db.insert_or_update(entry("/x/one", 2));
             db.delete(PathBuf::from("/x/two"));
             db.flush().unwrap();
             let one = db.by_path(Path::new("/x/one")).unwrap().unwrap();
@@ -514,11 +514,11 @@ mod tests {
             "/ab/four",
             "/a-b/five",
         ] {
-            db.upsert(entry(path, 1));
+            db.insert_or_update(entry(path, 1));
         }
         let mut other = entry("/a/other_fs", 1);
         other.fsid = FsId([8; 16]);
-        db.upsert(other);
+        db.insert_or_update(other);
         db.flush().unwrap();
 
         let fs = FsId([7; 16]);
@@ -574,7 +574,7 @@ mod tests {
                         start.wait();
                         let db = Db::open(path).unwrap();
                         for j in 0..100 {
-                            db.upsert(entry(&format!("/{i}/{j}"), i as u8));
+                            db.insert_or_update(entry(&format!("/{i}/{j}"), i as u8));
                         }
                         db.flush().unwrap();
                         assert!(db.by_path(Path::new(&format!("/{i}/0"))).unwrap().is_some());

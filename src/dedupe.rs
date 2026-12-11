@@ -345,6 +345,7 @@ mod tests {
             file: FoundFile {
                 path: PathBuf::new(),
                 fsid: FsId([0; 16]),
+                dev: 0,
                 ino: 0,
                 size: 8192,
                 mtime_ns: 0,

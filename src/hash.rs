@@ -54,7 +54,7 @@ fn hash_and_store(
     };
     Stats::add(&stats.hashed, 1);
     Stats::add(&stats.hashed_bytes, file.size);
-    db.upsert(Entry {
+    db.insert_or_update(Entry {
         path: file.path.clone(),
         fsid: file.fsid,
         ino: file.ino,

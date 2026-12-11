@@ -221,6 +221,22 @@ impl Fs {
         );
         path
     }
+
+    /// A snapshot of subvolume `from` at `to`.
+    pub fn snapshot(&self, from: &str, to: &str) -> PathBuf {
+        let (from, to) = (self.path(from), self.path(to));
+        must(
+            "btrfs",
+            &[
+                "-q",
+                "subvolume",
+                "snapshot",
+                from.to_str().unwrap(),
+                to.to_str().unwrap(),
+            ],
+        );
+        to
+    }
 }
 
 impl Drop for Fs {
