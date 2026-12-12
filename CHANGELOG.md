@@ -1,0 +1,11 @@
+# rdedupe changelog
+
+## 0.1.0
+
+First release.
+
+- Deduplicates identical files (of at least 4 KiB) on btrfs and XFS with `FIDEDUPERANGE`, across all the directories given. The kernel compares the files itself before sharing anything.
+- Keeps file hashes in a persistent SQLite database so unchanged files aren't hashed again. Several runs, filesystems, and concurrent runs can share one database.
+- Skips files that already share their storage using FIEMAP.
+- Works on all CPU cores in parallel. If a directory is on a hard disk, defaults to one thread.
+- `--dry-run` finds and hashes files, updates the database, and reports what would be deduped.
