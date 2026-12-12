@@ -727,7 +727,7 @@ fn filesystems_that_cant_dedupe_fail_the_run_before_reading_anything() {
             assert_eq!(counts.files, 0, "{kind:?}: nothing walked: {counts:?}");
             assert_eq!(support::rows(&db), 0, "{kind:?}");
         }
-        // The probe leaves nothing behind.
+        // Checking the filesystem wrote nothing to it.
         let mut names: Vec<_> = fs::read_dir(bad.root())
             .unwrap()
             .map(|entry| entry.unwrap().file_name())

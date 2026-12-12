@@ -9,6 +9,20 @@ File-level deduplication for Linux filesystems **btrfs** and **XFS** that suppor
 - Files that already share their storage (seen through FIEMAP) are skipped.
 - By default rdedupe uses all CPU cores in parallel. When a directory is on a hard disk it defaults to single-threaded to avoid seek time penalties.
 
+## Why?
+
+There are many very good deduping tools out there. I wrote this one because I wanted something tailored for my particular use-cases:
+
+- File-level deduplication instead of block-level deduplication. This avoids introducing fragmentation which can hurt seek times on HDDs.
+- An efficient and robust hash database for deduplication on a regular schedule.
+- No support for hard links or anything which could potentially corrupt. rdedupe only writes to its database and calls `FIDEDUPERANGE`.
+
+## Requirements
+
+- Rust 1.93
+- Linux kernel 5.2 or later (latest LTS recommended)
+- btrfs, or XFS made with reflink (default since xfsprogs 5.1)
+
 ## Usage
 
 ```
@@ -24,9 +38,9 @@ Options:
       --dry-run
           Do everything except the deduplication itself: find, hash and update the database, and report what would be deduped
   -v, --verbose
-          Print every file deduped, as `source -> destination (size)`
+          Print every file deduped, as `source -> destination (size)`, and every file skipped because it changed or went away during the run
   -j, --jobs <N>
-          How many files to work on at once. Defaults to one per CPU, or to 1 when any DIR is on a hard disk.
+          How many files to work on at once. Defaults to one per CPU, or to 1 when any DIR is on a hard disk
   -h, --help
           Print help
 ```

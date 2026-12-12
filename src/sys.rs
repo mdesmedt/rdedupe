@@ -3,21 +3,22 @@
 //! whether it is on a spinning disk, and fadvise.
 
 use std::ffi::{c_int, c_ulong, c_void};
-use std::fs::{File, OpenOptions};
-use std::io::{self, Write};
+use std::fs::File;
+use std::io;
 use std::mem::{size_of, zeroed};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
 use linux_raw_sys::btrfs::{
     BTRFS_ROOT_SUBVOL_RDONLY, btrfs_ioctl_fs_info_args, btrfs_ioctl_get_subvol_info_args,
 };
-use linux_raw_sys::errno::{EINVAL, ENOTTY, EOPNOTSUPP, EXDEV};
 use linux_raw_sys::general::{
-    __IncompleteArrayField, BTRFS_SUPER_MAGIC, FILE_DEDUPE_RANGE_DIFFERS, FILE_DEDUPE_RANGE_SAME,
-    O_TMPFILE, POSIX_FADV_DONTNEED, POSIX_FADV_NOREUSE, POSIX_FADV_SEQUENTIAL, POSIX_FADV_WILLNEED,
-    file_dedupe_range, file_dedupe_range_info, fsuuid2, statfs,
+    __IncompleteArrayField, BTRFS_SUPER_MAGIC, EXFAT_SUPER_MAGIC, EXT4_SUPER_MAGIC,
+    F2FS_SUPER_MAGIC, FILE_DEDUPE_RANGE_DIFFERS, FILE_DEDUPE_RANGE_SAME, MSDOS_SUPER_MAGIC,
+    NFS_SUPER_MAGIC, POSIX_FADV_DONTNEED, POSIX_FADV_NOREUSE, POSIX_FADV_SEQUENTIAL,
+    POSIX_FADV_WILLNEED, SMB2_SUPER_MAGIC, TMPFS_MAGIC, XFS_SUPER_MAGIC, file_dedupe_range,
+    file_dedupe_range_info, fsuuid2, statfs,
 };
 use linux_raw_sys::ioctl::{
     BTRFS_IOC_FS_INFO, BTRFS_IOC_GET_SUBVOL_INFO, FIDEDUPERANGE, FIEMAP_EXTENT_DATA_ENCRYPTED,
@@ -273,45 +274,52 @@ pub fn dedupe_range(source: &File, dest: &File, offset: u64, len: u64) -> io::Re
     }
 }
 
-/// How much the probe of [`supports_dedupe`] writes to each of its files:
-/// more than any block size, so that btrfs can't store it inline in the
-/// metadata, where it can't be deduped.
-const PROBE_LEN: usize = 128 << 10;
+/// `_IOR('X', 126, struct xfs_fsop_geom)`, XFS_IOC_FSGEOMETRY, which
+/// linux-raw-sys doesn't have.
+const XFS_IOC_FSGEOMETRY: c_ulong = 0x8100_587e;
 
-/// Whether the filesystem `dir` is on can dedupe files, found out by
-/// deduping two small files made in `dir` for the purpose. They are made
-/// unnamed (O_TMPFILE), so they never show up in `dir`, and are gone once
-/// closed. None if it can't tell, such as when it may not make files there.
-///
-/// Whether the filesystem has FIDEDUPERANGE at all isn't enough to go by:
-/// XFS has it, but only works when made with reflink support.
+/// In `xfs_fsop_geom`'s flags: made with reflink, so files can share blocks.
+const XFS_FSOP_GEOM_FLAGS_REFLINK: u32 = 1 << 20;
+
+/// `struct xfs_fsop_geom`, of which only the flags are read.
+#[repr(C)]
+struct XfsFsopGeom {
+    _sizes: [u32; 8],
+    _blocks: [u64; 4],
+    _uuid: [u8; 16],
+    _stripe: [u32; 2],
+    _version: i32,
+    flags: u32,
+    _rest: [u8; 160],
+}
+
+// The ioctl number holds the struct's size: the kernel refuses any other.
+const _: () = assert!(size_of::<XfsFsopGeom>() == 256);
+
+/// Whether the filesystem `dir` is on can dedupe files, going by its type:
+/// btrfs always can, XFS only when made with reflink, and the common
+/// filesystems that have no FIDEDUPERANGE never can. None for any other
+/// filesystem, or if it can't tell. Nothing is written to find out.
 pub fn supports_dedupe(dir: &Path) -> Option<bool> {
-    let make = || -> io::Result<File> {
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .mode(0o600)
-            .custom_flags(O_TMPFILE as i32)
-            .open(dir)?;
-        file.write_all(&[0x5a; PROBE_LEN])?;
-        Ok(file)
-    };
-    let (Ok(a), Ok(b)) = (make(), make()) else {
+    let file = File::open(dir).ok()?;
+    let mut stat: statfs = unsafe { zeroed() };
+    if unsafe { fstatfs(file.as_raw_fd(), &mut stat) } < 0 {
         return None;
-    };
-    match dedupe_range(&a, &b, 0, PROBE_LEN as u64) {
-        Ok(true) => Some(true),
-        // The two hold the same bytes: a filesystem that says otherwise is
-        // broken in a way this can't make sense of.
-        Ok(false) => None,
-        Err(e) => {
-            // What the kernel says when the filesystem doesn't do it.
-            let unsupported = [EOPNOTSUPP, EINVAL, ENOTTY, EXDEV].map(|errno| errno as i32);
-            match e.raw_os_error() {
-                Some(errno) if unsupported.contains(&errno) => Some(false),
-                _ => None,
+    }
+    match stat.f_type as u32 {
+        BTRFS_SUPER_MAGIC => Some(true),
+        XFS_SUPER_MAGIC => {
+            let mut geom: XfsFsopGeom = unsafe { zeroed() };
+            let request = XFS_IOC_FSGEOMETRY;
+            if unsafe { ioctl(file.as_raw_fd(), request, (&raw mut geom).cast()) } < 0 {
+                return None;
             }
+            Some(geom.flags & XFS_FSOP_GEOM_FLAGS_REFLINK != 0)
         }
+        // NFS and SMB can clone files, but not dedupe them.
+        EXT4_SUPER_MAGIC | TMPFS_MAGIC | F2FS_SUPER_MAGIC | MSDOS_SUPER_MAGIC
+        | EXFAT_SUPER_MAGIC | NFS_SUPER_MAGIC | SMB2_SUPER_MAGIC => Some(false),
+        _ => None,
     }
 }
 
