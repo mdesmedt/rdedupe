@@ -17,6 +17,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use rusqlite::config::DbConfig;
 use rusqlite::{
     CachedStatement, Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior,
     params,
@@ -156,6 +157,12 @@ fn read_entry(row: &rusqlite::Row) -> rusqlite::Result<Entry> {
 fn open_connection(path: &Path) -> Result<Connection> {
     let conn = Connection::open(path)?;
     conn.busy_timeout(BUSY_TIMEOUT)?;
+    // Keep each statement's query plan for good. Otherwise SQLite may plan a
+    // statement again whenever the values bound to it change: SQLite 3.54.0
+    // did so for every lookup of a join, which made each one several times
+    // slower, and STAT4 does so once ANALYZE has run. Nothing here gains
+    // from a plan that looks at the values bound.
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG, true)?;
     Ok(conn)
 }
 
@@ -549,6 +556,39 @@ mod tests {
         db.flush().unwrap();
         assert_eq!(dirs(), before - 1);
         assert_eq!(under("/a"), paths(&["/a/b/two"]));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A lookup reuses its statement as prepared, whatever paths are looked
+    /// up: preparing it again for each one makes phase 2 many times slower.
+    /// SQLite 3.54.0 did that to every join with a value bound, and STAT4
+    /// does it once ANALYZE has run, unless the connection keeps its plans.
+    #[test]
+    fn lookups_are_not_prepared_again() {
+        let dir = std::env::temp_dir().join(format!("rdedupe-unit-plan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("db.sqlite")).unwrap();
+        for i in 0..100 {
+            db.insert_or_update(entry(&format!("/d{}/f{i}", i % 10), 1));
+        }
+        db.flush().unwrap();
+        db.read(|conn| conn.execute_batch("ANALYZE")).unwrap();
+
+        let reprepared = db
+            .with_reader(|reader| {
+                for i in 0..1000 {
+                    // Found, and not found.
+                    let found = reader.by_path(Path::new(&format!("/d{}/f{i}", i % 10)));
+                    assert_eq!(found.unwrap().is_some(), i < 100);
+                }
+                reader
+                    .by_path
+                    .get_status(rusqlite::StatementStatus::RePrepare)
+            })
+            .unwrap();
+        assert_eq!(reprepared, 0);
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
