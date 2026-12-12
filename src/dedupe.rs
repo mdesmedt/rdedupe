@@ -368,16 +368,27 @@ fn dedupe_file(
 }
 
 /// Dedupes `dest` against `source` a chunk at a time, dropping what each
-/// chunk read from the page cache.
+/// chunk read from the page cache. Each chunk of both files is read ahead
+/// while the one before it is compared, so the kernel's compare finds its
+/// pages already cached.
 fn dedupe_chunks(
     source: &File,
     source_cache: SourceCache,
     dest: &File,
     size: u64,
 ) -> io::Result<Outcome> {
+    let prefetch = |offset: u64| {
+        if offset < size {
+            let len = CHUNK.min(size - offset);
+            sys::prefetch(source, offset, len);
+            sys::prefetch(dest, offset, len);
+        }
+    };
+    prefetch(0);
     let mut offset = 0;
     while offset < size {
         let len = CHUNK.min(size - offset);
+        prefetch(offset + len);
         let same = sys::dedupe_range(source, dest, offset, len);
         sys::drop_cache(dest, offset, len);
         if let SourceCache::Drop = source_cache {

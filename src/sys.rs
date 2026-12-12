@@ -16,8 +16,8 @@ use linux_raw_sys::btrfs::{
 use linux_raw_sys::errno::{EINVAL, ENOTTY, EOPNOTSUPP, EXDEV};
 use linux_raw_sys::general::{
     __IncompleteArrayField, BTRFS_SUPER_MAGIC, FILE_DEDUPE_RANGE_DIFFERS, FILE_DEDUPE_RANGE_SAME,
-    O_TMPFILE, POSIX_FADV_DONTNEED, POSIX_FADV_NOREUSE, POSIX_FADV_SEQUENTIAL, file_dedupe_range,
-    file_dedupe_range_info, fsuuid2, statfs,
+    O_TMPFILE, POSIX_FADV_DONTNEED, POSIX_FADV_NOREUSE, POSIX_FADV_SEQUENTIAL, POSIX_FADV_WILLNEED,
+    file_dedupe_range, file_dedupe_range_info, fsuuid2, statfs,
 };
 use linux_raw_sys::ioctl::{
     BTRFS_IOC_FS_INFO, BTRFS_IOC_GET_SUBVOL_INFO, FIDEDUPERANGE, FIEMAP_EXTENT_DATA_ENCRYPTED,
@@ -188,6 +188,28 @@ pub fn read_once(file: &File) {
 /// doesn't push everything else out of the page cache. Dirty pages stay.
 pub fn drop_cache(file: &File, offset: u64, len: u64) {
     advise(file, offset, len, POSIX_FADV_DONTNEED);
+}
+
+/// Starts reading `len` bytes of the file from `offset` into the page cache,
+/// in large requests, without waiting for them. FIDEDUPERANGE compares the
+/// two files a page at a time, waiting on each page it doesn't find cached
+/// before it asks for the next, with no readahead: on a hard disk that is a
+/// small read per round trip.
+pub fn prefetch(file: &File, offset: u64, len: u64) {
+    // The kernel reads no more for one WILLNEED than the device's readahead
+    // window, and quietly ignores the rest of the range: 4 MiB of a 16 MiB
+    // one on a btrfs array. So it's asked for in pieces of the kernel's
+    // default readahead window, which btrfs and most disks exceed; the block
+    // layer merges the adjacent reads again. Where the window was tuned
+    // smaller still, the rest of each piece is read a page at a time by
+    // FIDEDUPERANGE: slower, never wrong.
+    const PIECE: u64 = 128 << 10;
+    let end = offset.saturating_add(len);
+    let mut piece = offset;
+    while piece < end {
+        advise(file, piece, PIECE.min(end - piece), POSIX_FADV_WILLNEED);
+        piece += PIECE;
+    }
 }
 
 fn advise(file: &File, offset: u64, len: u64, advice: u32) {
