@@ -7,13 +7,14 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{File, Metadata};
 use std::io;
 use std::os::unix::fs::MetadataExt;
+use std::path::PathBuf;
 
 use anyhow::Result;
 use rayon::prelude::*;
 
 use crate::Options;
 use crate::check::Hashed;
-use crate::db::{Db, Hash};
+use crate::db::Db;
 use crate::find::{FoundFile, FsIds, mtime_ns, open_nofollow};
 use crate::report::{self, Stats};
 use crate::sys::{self, Extent, FsId, Storage};
@@ -39,6 +40,7 @@ pub struct Group {
 /// A file of a group, checked to be still as it was found.
 struct Candidate {
     file: FoundFile,
+    path: PathBuf,
     dev: u64,
     /// Where its data is stored: its extents, or Unknown. Never Inline, as
     /// such a file is left out.
@@ -99,20 +101,32 @@ fn choose_source(files: &[Candidate]) -> usize {
 /// and keeps the groups of more than one. Largest files first: phase 4 then
 /// frees the most space soonest, and doesn't end on one large group running
 /// alone.
-pub fn groups(hashed: Vec<Hashed>) -> Vec<Group> {
-    let mut by_content: HashMap<(FsId, u64, Hash), Vec<FoundFile>> = HashMap::new();
-    for (file, hash) in hashed {
-        by_content
-            .entry((file.fsid, file.size, hash))
-            .or_default()
-            .push(file);
+///
+/// The files are sorted rather than gathered in a map: most often nearly
+/// every file has contents of its own, and a map would hold a list for each.
+pub fn groups(mut hashed: Vec<Hashed>) -> Vec<Group> {
+    // What files with the same contents share, in the order of the groups.
+    let key = |(file, hash): &Hashed| (Reverse(file.size), file.fsid(), *hash);
+    hashed.par_sort_unstable_by_key(key);
+
+    let mut groups = Vec::new();
+    let mut files = hashed.into_iter().peekable();
+    while let Some(first) = files.next() {
+        let first_key = key(&first);
+        let same = |file: &Hashed| key(file) == first_key;
+        if !files.peek().is_some_and(same) {
+            continue;
+        }
+        let mut group = Group {
+            fsid: first.0.fsid(),
+            size: first.0.size,
+            files: vec![first.0],
+        };
+        while let Some((file, _)) = files.next_if(same) {
+            group.files.push(file);
+        }
+        groups.push(group);
     }
-    let mut groups: Vec<Group> = by_content
-        .into_iter()
-        .filter(|(_, files)| files.len() > 1)
-        .map(|((fsid, size, _), files)| Group { fsid, size, files })
-        .collect();
-    groups.sort_unstable_by_key(|group| Reverse(group.size));
     groups
 }
 
@@ -175,11 +189,11 @@ fn dedupe_group(
     let source_file = match reopen(source) {
         Ok(Some(file)) => file,
         Ok(None) => {
-            stats.stale(&source.file.path);
+            stats.stale(&source.path);
             return Ok(());
         }
         Err(e) => {
-            stats.warning(&source.file.path, e);
+            stats.warning(&source.path, e);
             return Ok(());
         }
     };
@@ -197,8 +211,8 @@ fn dedupe_group(
                 if options.verbose {
                     stats.print(format!(
                         "{} -> {} ({})",
-                        report::highlighted(source.file.path.display()),
-                        report::highlighted(dest.file.path.display()),
+                        report::highlighted(source.path.display()),
+                        report::highlighted(dest.path.display()),
                         report::human(group.size)
                     ));
                 }
@@ -208,21 +222,21 @@ fn dedupe_group(
             Ok(Outcome::Differs) => {
                 stats.warn(format!(
                     "{}: differs from {} despite the same hash, both will be hashed again next run",
-                    dest.file.path.display(),
-                    source.file.path.display()
+                    dest.path.display(),
+                    source.path.display()
                 ));
                 Stats::add(&stats.differs, 1);
                 // One of the two hashes is wrong: a file was changed in a
                 // way its mtime doesn't show. Which one can't be told, so
                 // both are forgotten.
-                db.delete(dest.file.path.clone());
+                db.delete(dest.path.clone());
                 if !source_forgotten {
-                    db.delete(source.file.path.clone());
+                    db.delete(source.path.clone());
                     source_forgotten = true;
                 }
             }
-            Ok(Outcome::Changed) => stats.stale(&dest.file.path),
-            Err(e) => stats.warning(&dest.file.path, e),
+            Ok(Outcome::Changed) => stats.stale(&dest.path),
+            Err(e) => stats.warning(&dest.path, e),
         }
     }
     sys::drop_cache(&source_file, 0, 0);
@@ -252,15 +266,16 @@ fn check(
     stats: &Stats,
     fsids: &FsIds,
 ) -> Option<Candidate> {
+    let path = found.path();
     // Still there, and not a symlink.
-    let file = match open_nofollow(&found.path) {
+    let file = match open_nofollow(&path) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            stats.stale(&found.path);
+            stats.stale(&path);
             return None;
         }
         Err(e) => {
-            stats.warning(&found.path, e);
+            stats.warning(&path, e);
             return None;
         }
     };
@@ -268,14 +283,14 @@ fn check(
     let meta = match file.metadata() {
         Ok(meta) => meta,
         Err(e) => {
-            stats.warning(&found.path, e);
+            stats.warning(&path, e);
             return None;
         }
     };
 
     // Same inode, size and mtime as when it was found and hashed.
     if !unchanged(&meta, found) {
-        stats.stale(&found.path);
+        stats.stale(&path);
         return None;
     }
 
@@ -284,7 +299,7 @@ fn check(
         Ok(fsid) if fsid == group.fsid => {}
         Ok(_) => return None,
         Err(e) => {
-            stats.warning(&found.path, e);
+            stats.warning(&path, e);
             return None;
         }
     }
@@ -294,7 +309,7 @@ fn check(
         Ok(false) => {}
         Ok(true) => return None,
         Err(e) => {
-            stats.warning(&found.path, e);
+            stats.warning(&path, e);
             return None;
         }
     }
@@ -318,6 +333,7 @@ fn check(
     }
     Some(Candidate {
         file: found.clone(),
+        path,
         dev: meta.dev(),
         storage,
     })
@@ -326,7 +342,7 @@ fn check(
 /// Opens a file again, if it is still the one that was checked: None if it
 /// changed or went away since.
 fn reopen(candidate: &Candidate) -> io::Result<Option<File>> {
-    let file = match open_nofollow(&candidate.file.path) {
+    let file = match open_nofollow(&candidate.path) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
@@ -405,19 +421,24 @@ fn dedupe_chunks(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
+    use crate::find::Dir;
+    use std::sync::Arc;
 
     /// A file whose data is stored at `physical`, or somewhere unknown.
     fn file(physical: Option<u64>) -> Candidate {
         Candidate {
             file: FoundFile {
-                path: PathBuf::new(),
-                fsid: FsId([0; 16]),
+                dir: Arc::new(Dir {
+                    path: PathBuf::new(),
+                    fsid: FsId([0; 16]),
+                }),
+                name: std::ffi::OsStr::new("file").into(),
                 dev: 0,
                 ino: 0,
                 size: 8192,
                 mtime_ns: 0,
             },
+            path: PathBuf::new(),
             dev: 0,
             storage: match physical {
                 Some(physical) => Storage::Extents(vec![Extent {
@@ -445,5 +466,50 @@ mod tests {
         assert!(!already_shared(&file(None), &file(None)));
         assert!(already_shared(&file(Some(4096)), &file(Some(4096))));
         assert!(!already_shared(&file(Some(4096)), &file(Some(8192))));
+    }
+
+    #[test]
+    fn groups_are_files_with_the_same_contents_on_one_filesystem() {
+        let hashed = |name: &str, fs: u8, size: u64, hash: u8| {
+            let file = FoundFile {
+                dir: Arc::new(Dir {
+                    path: PathBuf::from("/d"),
+                    fsid: FsId([fs; 16]),
+                }),
+                name: std::ffi::OsStr::new(name).into(),
+                dev: 0,
+                ino: 0,
+                size,
+                mtime_ns: 0,
+            };
+            (file, [hash; 32])
+        };
+        let found = vec![
+            hashed("small1", 1, 4096, 1),
+            hashed("alone", 1, 4096, 2),
+            hashed("big1", 1, 8192, 1),
+            hashed("other_fs", 2, 4096, 1),
+            hashed("small2", 1, 4096, 1),
+            hashed("big2", 1, 8192, 1),
+            hashed("small3", 1, 4096, 1),
+            hashed("other_size", 1, 5000, 1),
+        ];
+        let groups: Vec<Vec<String>> = groups(found)
+            .iter()
+            .map(|group| {
+                let mut names: Vec<String> = group
+                    .files
+                    .iter()
+                    .map(|file| file.name.to_str().unwrap().to_owned())
+                    .collect();
+                names.sort();
+                names
+            })
+            .collect();
+        // Largest first.
+        assert_eq!(
+            groups,
+            [vec!["big1", "big2"], vec!["small1", "small2", "small3"]]
+        );
     }
 }

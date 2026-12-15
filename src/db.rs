@@ -120,7 +120,7 @@ fn join_path(dir: Vec<u8>, name: &[u8]) -> PathBuf {
 }
 
 /// `dir` as a stored directory path: without a trailing slash.
-fn dir_bytes(dir: &Path) -> &[u8] {
+pub fn dir_bytes(dir: &Path) -> &[u8] {
     let mut bytes = path_bytes(dir);
     while bytes.len() > 1 && bytes.ends_with(b"/") {
         bytes = &bytes[..bytes.len() - 1];
@@ -252,20 +252,28 @@ impl Db {
         self.with_reader(|reader| reader.by_path(path))?
     }
 
-    /// The paths of every file on filesystem `fsid` below `dir`.
-    pub fn paths_under(&self, dir: &Path, fsid: FsId) -> Result<Vec<PathBuf>> {
+    /// Calls `each` with the directory and name of every file stored on
+    /// filesystem `fsid` below `dir`, in no particular order. The files are
+    /// read as they go rather than gathered first: there may be millions.
+    pub fn for_each_under(
+        &self,
+        dir: &Path,
+        fsid: FsId,
+        mut each: impl FnMut(&[u8], &[u8]),
+    ) -> Result<()> {
         let (from, to) = paths_below(dir);
         self.read(|conn| {
             // The files in `dir` itself, and those in the directories below.
-            conn.prepare_cached(
+            let mut statement = conn.prepare_cached(
                 "SELECT d.path, f.name
                  FROM files f JOIN dirs d ON d.id = f.dir JOIN filesystems s ON s.id = f.fs
                  WHERE (d.path = ?1 OR (d.path >= ?2 AND d.path < ?3)) AND s.fsid = ?4",
-            )?
-            .query_map(params![dir_bytes(dir), from, to, fsid.0], |row| {
-                Ok(join_path(row.get(0)?, &row.get::<_, Vec<u8>>(1)?))
-            })?
-            .collect()
+            )?;
+            let mut rows = statement.query(params![dir_bytes(dir), from, to, fsid.0])?;
+            while let Some(row) = rows.next()? {
+                each(row.get_ref(0)?.as_blob()?, row.get_ref(1)?.as_blob()?);
+            }
+            Ok(())
         })
     }
 
@@ -311,6 +319,12 @@ impl Reader<'_> {
     /// What is stored for `path`, if anything.
     pub fn by_path(&mut self, path: &Path) -> Result<Option<Entry>> {
         let (dir, name) = split_path(path);
+        self.by_key(dir, name)
+    }
+
+    /// What is stored for the file `name` in directory `dir`, as
+    /// [`FoundFile::key`](crate::find::FoundFile::key) gives them.
+    pub fn by_key(&mut self, dir: &[u8], name: &[u8]) -> Result<Option<Entry>> {
         let entry = self.by_path.query_row([dir, name], read_entry).optional()?;
         Ok(entry)
     }
@@ -432,6 +446,17 @@ fn id_of(tx: &Transaction, table: &str, column: &str, value: &[u8]) -> rusqlite:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Db {
+        /// The paths of every file stored on filesystem `fsid` below `dir`.
+        fn paths_under(&self, dir: &Path, fsid: FsId) -> Result<Vec<PathBuf>> {
+            let mut paths = Vec::new();
+            self.for_each_under(dir, fsid, |dir, name| {
+                paths.push(join_path(dir.to_vec(), name));
+            })?;
+            Ok(paths)
+        }
+    }
 
     #[test]
     fn paths_below_a_directory() {

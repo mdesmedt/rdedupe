@@ -6,6 +6,8 @@
 //! the walk didn't find are forgotten.
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -28,27 +30,16 @@ pub struct Checked {
     pub to_hash: Vec<FoundFile>,
 }
 
-/// Keeps one path to each file: of several hard links to it, the first in
-/// order. The rest would only read the same data again. Always the same one,
-/// so the database finds the hash it stored for it last run.
+/// Sorts the files in the database's order of paths, as
+/// [`FoundFile::key`] gives it, and keeps one path to each file: of several
+/// hard links to it, the first in that order. The rest would only read the
+/// same data again. Always the same one, so the database finds the hash it
+/// stored for it last run.
 pub fn one_path_per_file(files: &mut Vec<FoundFile>) {
-    // For each file, as (device, inode), the index of the path kept.
-    let mut kept: HashMap<(u64, u64), usize> = HashMap::new();
-    for (i, file) in files.iter().enumerate() {
-        kept.entry((file.dev, file.ino))
-            .and_modify(|k| {
-                if file.path < files[*k].path {
-                    *k = i;
-                }
-            })
-            .or_insert(i);
-    }
-    let mut keep = vec![false; files.len()];
-    for i in kept.into_values() {
-        keep[i] = true;
-    }
-    let mut keep = keep.into_iter();
-    files.retain(|_| keep.next().unwrap());
+    files.par_sort_unstable_by(|a, b| a.key().cmp(&b.key()));
+    // Each file, as (device, inode).
+    let mut seen = HashSet::new();
+    files.retain(|file| seen.insert((file.dev, file.ino)));
 }
 
 /// Keeps only the files that share their size with another file on their
@@ -57,9 +48,9 @@ pub fn one_path_per_file(files: &mut Vec<FoundFile>) {
 pub fn keep_same_size(files: &mut Vec<FoundFile>) {
     let mut sizes: HashMap<(FsId, u64), usize> = HashMap::new();
     for file in files.iter() {
-        *sizes.entry((file.fsid, file.size)).or_default() += 1;
+        *sizes.entry((file.fsid(), file.size)).or_default() += 1;
     }
-    files.retain(|file| sizes[&(file.fsid, file.size)] > 1);
+    files.retain(|file| sizes[&(file.fsid(), file.size)] > 1);
 }
 
 /// Picks out the files in `found` that could have a copy, and looks each of
@@ -72,9 +63,8 @@ pub fn check_database(db: &Db, found: Found, stats: &Stats) -> Result<Checked> {
 
     // Every file kept still exists, whatever its size. The other paths to
     // them are forgotten.
-    let found_paths: HashSet<&Path> = candidates.iter().map(|file| file.path.as_path()).collect();
     for root in &found.roots {
-        forget_unfound(db, root, &found_paths, stats)?;
+        forget_unfound(db, root, &candidates, stats)?;
     }
 
     let all = candidates.len();
@@ -97,7 +87,7 @@ pub fn check_database(db: &Db, found: Found, stats: &Stats) -> Result<Checked> {
                 hashed.lock().unwrap().push((file, hash));
             }
             Ok(None) => to_hash.lock().unwrap().push(file),
-            Err(e) => stats.warning(&file.path, e),
+            Err(e) => stats.warning(&file.path(), e),
         }
         bar.inc(1);
     };
@@ -130,10 +120,11 @@ const LOOKUPS_PER_READER: usize = 1000;
 /// The file's hash from the database, if the database has one for it that
 /// is still up to date.
 fn known_hash(reader: &mut Reader, file: &FoundFile) -> Result<Option<Hash>> {
-    let Some(known) = reader.by_path(&file.path)? else {
+    let (dir, name) = file.key();
+    let Some(known) = reader.by_key(dir, name)? else {
         return Ok(None);
     };
-    let up_to_date = known.fsid == file.fsid
+    let up_to_date = known.fsid == file.fsid()
         && known.ino == file.ino
         && known.size == file.size
         && known.mtime_ns == file.mtime_ns;
@@ -148,27 +139,35 @@ fn known_hash(reader: &mut Reader, file: &FoundFile) -> Result<Option<Hash>> {
 /// database: those that are gone, and those the walk left out, such as
 /// files now too small or on a read-only mount. A file the walk missed
 /// through an error, under a directory it couldn't read say, is forgotten
-/// too, and simply hashed again once it is found.
-fn forget_unfound(db: &Db, root: &Root, found_paths: &HashSet<&Path>, stats: &Stats) -> Result<()> {
-    for path in db.paths_under(&root.path, root.fsid)? {
-        if !found_paths.contains(path.as_path()) {
-            db.delete(path);
+/// too, and simply hashed again once it is found. `found` is in the order
+/// [`one_path_per_file`] leaves it, so each file stored is looked for in it
+/// by binary search: the database's files are read as they go, without
+/// gathering them first, whatever order they come in.
+fn forget_unfound(db: &Db, root: &Root, found: &[FoundFile], stats: &Stats) -> Result<()> {
+    db.for_each_under(&root.path, root.fsid, |dir, name| {
+        let key = (dir, name);
+        if found.binary_search_by(|file| file.key().cmp(&key)).is_err() {
+            db.delete(Path::new(OsStr::from_bytes(dir)).join(OsStr::from_bytes(name)));
             Stats::add(&stats.pruned, 1);
         }
-    }
-    Ok(())
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
+    use crate::find::Dir;
+    use std::sync::Arc;
 
     /// A file on device `dev` of filesystem `fs`.
-    fn file_on(name: &str, fs: u8, dev: u64, ino: u64, size: u64) -> FoundFile {
+    fn file_on(path: &str, fs: u8, dev: u64, ino: u64, size: u64) -> FoundFile {
+        let path = Path::new(path);
         FoundFile {
-            path: PathBuf::from(name),
-            fsid: FsId([fs; 16]),
+            dir: Arc::new(Dir {
+                path: path.parent().unwrap().to_path_buf(),
+                fsid: FsId([fs; 16]),
+            }),
+            name: path.file_name().unwrap().into(),
             dev,
             ino,
             size,
@@ -181,8 +180,11 @@ mod tests {
         file_on(name, fs, fs as u64, ino, size)
     }
 
-    fn names(files: &[FoundFile]) -> Vec<&str> {
-        files.iter().map(|f| f.path.to_str().unwrap()).collect()
+    fn names(files: &[FoundFile]) -> Vec<String> {
+        files
+            .iter()
+            .map(|f| f.path().to_str().unwrap().to_owned())
+            .collect()
     }
 
     #[test]

@@ -4,6 +4,7 @@
 use std::fs::File;
 use std::io::{self, Read};
 use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 use std::sync::Mutex;
 
 use anyhow::Result;
@@ -30,8 +31,8 @@ pub fn hash_files(db: &Db, checked: Checked, stats: &Stats) -> Result<Vec<Hashed
     checked.to_hash.into_par_iter().for_each(|file| {
         let hash = match hash_and_store(db, &file, stats, &bar) {
             Ok(Some(hash)) => hash,
-            Ok(None) => return stats.stale(&file.path),
-            Err(e) => return stats.warning(&file.path, e),
+            Ok(None) => return stats.stale(&file.path()),
+            Err(e) => return stats.warning(&file.path(), e),
         };
         hashed.lock().unwrap().push((file, hash));
     });
@@ -49,14 +50,15 @@ fn hash_and_store(
     stats: &Stats,
     bar: &ProgressBar,
 ) -> io::Result<Option<Hash>> {
-    let Some(hash) = hash_file(file, bar)? else {
+    let path = file.path();
+    let Some(hash) = hash_file(&path, file, bar)? else {
         return Ok(None);
     };
     Stats::add(&stats.hashed, 1);
     Stats::add(&stats.hashed_bytes, file.size);
     db.insert_or_update(Entry {
-        path: file.path.clone(),
-        fsid: file.fsid,
+        path,
+        fsid: file.fsid(),
         ino: file.ino,
         size: file.size,
         mtime_ns: file.mtime_ns,
@@ -73,10 +75,10 @@ const BUFFER: usize = 1 << 20;
 /// until it was hashed, and one such file per job.
 const DROP_EVERY: u64 = 64 << 20;
 
-/// Reads and hashes the whole file. The bar moves along as it is read.
-/// None if the file changed or went away since it was found.
-fn hash_file(file: &FoundFile, bar: &ProgressBar) -> io::Result<Option<Hash>> {
-    let mut opened = match open_nofollow(&file.path) {
+/// Reads and hashes the whole file, at `path`. The bar moves along as it is
+/// read. None if the file changed or went away since it was found.
+fn hash_file(path: &Path, file: &FoundFile, bar: &ProgressBar) -> io::Result<Option<Hash>> {
+    let mut opened = match open_nofollow(path) {
         Ok(opened) => opened,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),

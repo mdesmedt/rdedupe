@@ -1,20 +1,22 @@
 //! Phase 1: walk the directory trees and list every file worth deduping.
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use indicatif::ProgressBar;
 use linux_raw_sys::general::O_NOFOLLOW;
 
+use crate::db;
 use crate::report::{self, Stats};
 use crate::sys::{self, FsId};
 
@@ -25,17 +27,43 @@ const PROGRESSBAR_REFRESH: Duration = Duration::from_millis(250);
 /// metadata, and there is little to gain from sharing them.
 pub const MIN_SIZE: u64 = 4096;
 
-/// A file found by the walk.
-#[derive(Debug, Clone)]
-pub struct FoundFile {
+/// A directory files were found in, and the filesystem it is on. All its
+/// files share one.
+#[derive(Debug)]
+pub struct Dir {
     pub path: PathBuf,
     pub fsid: FsId,
+}
+
+/// A file found by the walk. Every file found is held in memory until the
+/// run is over, so it is kept small: its directory is shared with the other
+/// files in it, rather than repeated in a path of its own.
+#[derive(Debug, Clone)]
+pub struct FoundFile {
+    pub dir: Arc<Dir>,
+    pub name: Box<OsStr>,
     /// The device it is on. Together with `ino` it names the file: on btrfs
     /// each subvolume has a device of its own, and numbers its inodes anew.
     pub dev: u64,
     pub ino: u64,
     pub size: u64,
     pub mtime_ns: i64,
+}
+
+impl FoundFile {
+    pub fn path(&self) -> PathBuf {
+        self.dir.path.join(&*self.name)
+    }
+
+    pub fn fsid(&self) -> FsId {
+        self.dir.fsid
+    }
+
+    /// Its directory and name, as the database keys it. Files sorted on this
+    /// are in the database's order of paths.
+    pub fn key(&self) -> (&[u8], &[u8]) {
+        (db::dir_bytes(&self.dir.path), self.name.as_bytes())
+    }
 }
 
 /// A directory that was walked, and the filesystem it is on.
@@ -225,19 +253,25 @@ struct Walk<'a> {
 impl Walk<'_> {
     /// Walks `dir`, which is on device `dir_dev` of the filesystem walked.
     fn walk<'s>(&'s self, scope: &rayon::Scope<'s>, dir: PathBuf, dir_dev: u64) {
-        let entries = match fs::read_dir(&dir) {
+        let dir = Arc::new(Dir {
+            path: dir,
+            fsid: self.fsid,
+        });
+        let entries = match fs::read_dir(&dir.path) {
             Ok(entries) => entries,
             // Removed since its parent was read.
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return self.stats.note(&dir, "went away during the run, skipped");
+                return self
+                    .stats
+                    .note(&dir.path, "went away during the run, skipped");
             }
-            Err(e) => return self.stats.warning(&dir, e),
+            Err(e) => return self.stats.warning(&dir.path, e),
         };
         for entry in entries {
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(e) => {
-                    self.stats.warning(&dir, e);
+                    self.stats.warning(&dir.path, e);
                     continue;
                 }
             };
@@ -260,7 +294,7 @@ impl Walk<'_> {
                     scope.spawn(move |scope| self.walk(scope, path, meta.dev()));
                 }
             } else if meta.is_file() {
-                if let Err(e) = self.file(path.clone(), &meta, dir_dev) {
+                if let Err(e) = self.file(&dir, &path, &meta, dir_dev) {
                     self.stats.warning(&path, e);
                 }
             }
@@ -298,16 +332,16 @@ impl Walk<'_> {
         }
     }
 
-    /// Adds the file at `path` to those found, if it is worth deduping.
-    /// `dir_dev` is the device its directory is on.
-    fn file(&self, path: PathBuf, meta: &Metadata, dir_dev: u64) -> Result<()> {
-        if meta.len() < MIN_SIZE || is_database_file(&path, self.db_path) {
+    /// Adds the file at `path` in `dir` to those found, if it is worth
+    /// deduping. `dir_dev` is the device its directory is on.
+    fn file(&self, dir: &Arc<Dir>, path: &Path, meta: &Metadata, dir_dev: u64) -> Result<()> {
+        if meta.len() < MIN_SIZE || is_database_file(path, self.db_path) {
             return Ok(());
         }
         // A file is almost always on the same device as its directory, and
         // so on the filesystem walked. If not, it is a file bind mounted from
         // somewhere, which may be another filesystem.
-        if meta.dev() != dir_dev && self.fsids.get(meta.dev(), &path)? != self.fsid {
+        if meta.dev() != dir_dev && self.fsids.get(meta.dev(), path)? != self.fsid {
             return Ok(());
         }
 
@@ -316,9 +350,12 @@ impl Walk<'_> {
 
         self.inc_progressbar();
 
+        let Some(name) = path.file_name() else {
+            bail!("a file without a name");
+        };
         let file = FoundFile {
-            path,
-            fsid: self.fsid,
+            dir: Arc::clone(dir),
+            name: name.into(),
             dev: meta.dev(),
             ino: meta.ino(),
             size: meta.len(),

@@ -39,7 +39,7 @@ const FS_IOC_GETFSUUID: c_ulong = 0x8011_1500;
 /// Identifies one filesystem. FIDEDUPERANGE works between any two files on
 /// the same filesystem, across mounts and btrfs subvolumes. Stays the same
 /// across mounts and reboots.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FsId(pub [u8; 16]);
 
 /// Which filesystem `file` is on.
