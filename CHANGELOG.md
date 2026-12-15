@@ -1,5 +1,9 @@
 # rdedupe changelog
 
+## 0.1.1
+
+- Cut memory usage approximately in half
+
 ## 0.1.0
 
 First release.
