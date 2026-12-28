@@ -1204,3 +1204,86 @@ fn a_copy_one_block_smaller_is_selected_for_space() {
     let files = [&*larger, &*links[0], &*links[1], &*smaller];
     assert_selected(&files, &selected, &data, "one block smaller");
 }
+
+/// Reserves `len` bytes past the end of the file, leaving its size alone.
+fn reserve_past_end(path: &Path, len: u64) {
+    let size = fs::metadata(path).unwrap().len();
+    let before = support::storage(path);
+    support::must(
+        "fallocate",
+        &[
+            "--keep-size",
+            "--offset",
+            &size.to_string(),
+            "--length",
+            &len.to_string(),
+            path.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(fs::metadata(path).unwrap().len(), size);
+    assert_ne!(support::storage(path), before, "fixture: nothing reserved");
+}
+
+/// Where the file's own data is stored, without what is reserved past its end.
+fn storage_of_data(path: &Path) -> Runs {
+    let size = fs::metadata(path).unwrap().len();
+    support::storage(path)
+        .into_iter()
+        .filter(|&(logical, _, _)| logical < size)
+        .map(|(logical, physical, len)| (logical, physical, len.min(size - logical)))
+        .collect()
+}
+
+#[test]
+fn space_reserved_past_the_end_of_a_file_is_ignored() {
+    for kind in KINDS {
+        for optimize in [Optimize::Space, Optimize::Contiguity] {
+            for size in [4 * MIB, 4 * MIB + 123] {
+                let fs = Fs::new(kind);
+                let data = support::random(74, size);
+                let files = ["a", "b", "c"].map(|name| fs.write(name, &data));
+                for file in &files {
+                    fs::File::open(file).unwrap().sync_all().unwrap();
+                }
+                // Each a different amount, and one none.
+                reserve_past_end(&files[0], 4 * MIB);
+                reserve_past_end(&files[1], 9 * MIB);
+
+                let run = || support::run_optimizing(&fs.db(), &[fs.root()], optimize);
+                let what = format!("{kind:?} {optimize:?} {size}");
+                let first = run();
+                assert_eq!((first.deduped, first.warnings), (2, 0), "{what} {first:?}");
+                let second = run();
+                assert_eq!(
+                    (second.already_shared, second.deduped),
+                    (2, 0),
+                    "{what} {second:?}"
+                );
+                for file in &files[1..] {
+                    assert_eq!(storage_of_data(&files[0]), storage_of_data(file), "{what}");
+                }
+                assert_holds(&[&files[0], &files[1], &files[2]], &data);
+            }
+        }
+    }
+}
+
+#[test]
+fn reserved_space_does_not_count_against_a_smaller_copy() {
+    let fs = Fs::new(Kind::Btrfs);
+    let data = compressible(75, 4 * MIB);
+    let plain = fs.write("plain", &data);
+    fs::create_dir(fs.path("zstd")).unwrap();
+    compress(&fs.path("zstd"));
+    let small = fs.write("zstd/f", &data);
+    fs::File::open(&small).unwrap().sync_all().unwrap();
+    // More than compression saves.
+    reserve_past_end(&small, 16 * MIB);
+
+    let selected = storage_of_data(&small);
+    let counts = support::run_optimizing(&fs.db(), &[fs.root()], Optimize::Space);
+    assert_eq!((counts.deduped, counts.warnings), (1, 0), "{counts:?}");
+    assert_eq!(storage_of_data(&plain), selected);
+    assert_eq!(storage_of_data(&small), selected);
+    assert_holds(&[&plain, &small], &data);
+}

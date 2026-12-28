@@ -407,9 +407,14 @@ pub struct Layout {
 
 /// Where the file's data is stored. Neighbouring extents are merged, as
 /// [`merge`] says, so that two files sharing the same storage compare equal.
+///
+/// Space reserved past the end of the file, as `fallocate --keep-size` does,
+/// is left out: it holds none of the file's data, and deduping doesn't touch
+/// it. Were it counted, such a file would never look shared.
 pub fn extent_map(file: &File) -> io::Result<Storage> {
     let mut pieces = Vec::new();
-    for e in fiemap(file)? {
+    let size = file.metadata()?.len();
+    for e in fiemap(file, size)? {
         if e.fe_flags & FIEMAP_EXTENT_DATA_INLINE != 0 {
             return Ok(Storage::Inline);
         }
@@ -420,7 +425,8 @@ pub fn extent_map(file: &File) -> io::Result<Storage> {
             extent: Extent {
                 logical: e.fe_logical,
                 physical: e.fe_physical,
-                length: e.fe_length,
+                // The last one can reach past the end of the file.
+                length: e.fe_length.min(size.saturating_sub(e.fe_logical)),
             },
             encoded: e.fe_flags & FIEMAP_EXTENT_ENCODED != 0,
         });
@@ -428,16 +434,16 @@ pub fn extent_map(file: &File) -> io::Result<Storage> {
     Ok(Storage::Extents(layout(&pieces)))
 }
 
-/// Every extent of the file, as FIEMAP reports them, asked for
-/// [`FIEMAP_EXTENTS`] at a time.
-fn fiemap(file: &File) -> io::Result<Vec<FiemapExtent>> {
+/// Every extent of the file's first `size` bytes, as FIEMAP reports them,
+/// asked for [`FIEMAP_EXTENTS`] at a time.
+fn fiemap(file: &File, size: u64) -> io::Result<Vec<FiemapExtent>> {
     let mut all = Vec::new();
     let mut fiemap: Box<Fiemap> = Box::new(unsafe { zeroed() });
     let mut start = 0;
-    loop {
-        // Ask for the extents from `start` to the end of the file.
+    while start < size {
+        // Ask for the extents from `start` on.
         fiemap.fm_start = start;
-        fiemap.fm_length = u64::MAX - start;
+        fiemap.fm_length = size - start;
         fiemap.fm_flags = FIEMAP_FLAG_SYNC;
         fiemap.fm_extent_count = FIEMAP_EXTENTS as u32;
         let request = FS_IOC_FIEMAP as c_ulong;
@@ -450,9 +456,10 @@ fn fiemap(file: &File) -> io::Result<Vec<FiemapExtent>> {
             Some(last) if last.fe_flags & FIEMAP_EXTENT_LAST == 0 => {
                 start = last.fe_logical + last.fe_length;
             }
-            _ => return Ok(all),
+            _ => break,
         }
     }
+    Ok(all)
 }
 
 /// One extent of a file as FIEMAP reports it.
