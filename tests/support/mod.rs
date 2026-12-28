@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::SystemTime;
 
 use rdedupe::Options;
+use rdedupe::dedupe::Optimize;
 use rdedupe::report::{Counts, Stats};
 
 pub const MIB: u64 = 1 << 20;
@@ -201,6 +202,23 @@ impl Fs {
         self.mnt.join(rel)
     }
 
+    /// Makes the kernel take the disk the filesystem is on for a hard disk,
+    /// or for an SSD.
+    pub fn set_rotational(&self, rotational: bool) {
+        let mounts = fs::read_to_string("/proc/self/mounts").unwrap();
+        let device = mounts
+            .lines()
+            .map(|line| line.split(' ').collect::<Vec<_>>())
+            .find(|fields| Path::new(fields[1]) == self.mnt)
+            .and_then(|fields| fields[0].strip_prefix("/dev/"))
+            .expect("fixture: the filesystem is on a device")
+            .to_owned();
+        let flag = format!("/sys/block/{device}/queue/rotational");
+        let value = if rotational { "1" } else { "0" };
+        fs::write(&flag, value).unwrap();
+        assert_eq!(fs::read_to_string(&flag).unwrap().trim(), value);
+    }
+
     /// A database outside the filesystem under test.
     pub fn db(&self) -> PathBuf {
         self.base.join("db.sqlite")
@@ -354,6 +372,7 @@ fn options(db: &Path, dirs: &[&Path], dry_run: bool) -> Options {
         dirs: dirs.iter().map(|d| d.to_path_buf()).collect(),
         dry_run,
         verbose: false,
+        optimize: None,
     }
 }
 
@@ -361,6 +380,17 @@ fn options(db: &Path, dirs: &[&Path], dry_run: bool) -> Options {
 pub fn run(db: &Path, dirs: &[&Path]) -> Counts {
     let stats = Stats::default();
     rdedupe::run(&options(db, dirs, false), &stats).expect("rdedupe run");
+    stats.snapshot()
+}
+
+/// A whole run with --optimize.
+pub fn run_optimizing(db: &Path, dirs: &[&Path], optimize: Optimize) -> Counts {
+    let stats = Stats::default();
+    let options = Options {
+        optimize: Some(optimize),
+        ..options(db, dirs, false)
+    };
+    rdedupe::run(&options, &stats).expect("rdedupe run");
     stats.snapshot()
 }
 

@@ -10,6 +10,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 
 use anyhow::Result;
+use clap::ValueEnum;
 use rayon::prelude::*;
 
 use crate::Options;
@@ -17,7 +18,7 @@ use crate::check::Hashed;
 use crate::db::Db;
 use crate::find::{FoundFile, FsIds, mtime_ns, open_nofollow};
 use crate::report::{self, Stats};
-use crate::sys::{self, Extent, FsId, Storage};
+use crate::sys::{self, FsId, Layout, Storage};
 
 /// The most one FIDEDUPERANGE call is asked to compare. btrfs caps a single
 /// call at 16 MiB.
@@ -28,6 +29,17 @@ const CHUNK: u64 = 16 << 20;
 /// done. A larger one is dropped a chunk at a time, and read again for each
 /// copy: holding all of it would push out everything else.
 const KEEP_SOURCE: u64 = 64 << 20;
+
+/// What to look for in the copy that is selected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Optimize {
+    /// Select the copy that takes the least space on disk, such as a
+    /// compressed one
+    Space,
+    /// Select the copy in the fewest pieces on disk, which a hard disk reads
+    /// with the fewest seeks
+    Contiguity,
+}
 
 /// Files with the same contents, on one filesystem: one item of phase 4's
 /// work.
@@ -68,33 +80,98 @@ fn unchanged(meta: &Metadata, file: &FoundFile) -> bool {
 /// Unknown storage is never shared: such a file is always deduped.
 fn already_shared(a: &Candidate, b: &Candidate) -> bool {
     match (&a.storage, &b.storage) {
-        (Storage::Extents(a), Storage::Extents(b)) => a == b,
+        (Storage::Extents(a), Storage::Extents(b)) => a.extents == b.extents,
         _ => false,
     }
 }
 
-/// Which file to dedupe the others against: one whose data the most others
-/// already share, so the fewest need deduping.
-fn choose_source(files: &[Candidate]) -> usize {
-    // How many files store their data in each place.
-    let mut sharing: HashMap<&Vec<Extent>, usize> = HashMap::new();
-    for file in files {
-        if let Storage::Extents(extents) = &file.storage {
-            *sharing.entry(extents).or_default() += 1;
-        }
-    }
-    let mut best = 0;
-    let mut best_sharing = 0;
+/// One of the places a group's data is stored in.
+#[derive(Debug, Clone, Copy)]
+struct Placement {
+    /// The first of the group's files stored there.
+    file: usize,
+    /// How many of the group's files are stored there.
+    sharing: u64,
+    /// The bytes it takes on disk.
+    size: u64,
+    /// The pieces it is in on disk.
+    fragments: u64,
+}
+
+/// Which file to dedupe the others against: one stored in the copy of the
+/// data that is best to select, as [`best_copy`] says. A file whose storage is
+/// unknown is chosen only if all are. Deduping makes every file of the group
+/// share the source's extents as they are, so its compression and
+/// fragmentation become those of all of them.
+fn choose_source(files: &[Candidate], optimize: Optimize) -> usize {
+    // The files stored in each place: the first of them, and how many.
+    let mut places: HashMap<&Layout, (usize, u64)> = HashMap::new();
     for (i, file) in files.iter().enumerate() {
-        let Storage::Extents(extents) = &file.storage else {
-            continue;
-        };
-        if sharing[extents] > best_sharing {
-            best = i;
-            best_sharing = sharing[extents];
+        if let Storage::Extents(layout) = &file.storage {
+            places.entry(layout).or_insert((i, 0)).1 += 1;
         }
     }
-    best
+    // Most often after the first run: nothing to choose, nor to measure.
+    if places.len() < 2 {
+        return places.values().next().map_or(0, |&(first, _)| first);
+    }
+    let mut copies: Vec<Placement> = places
+        .iter()
+        .map(|(layout, &(file, sharing))| Placement {
+            file,
+            sharing,
+            size: size_on_disk(&files[file], layout),
+            fragments: layout.fragments,
+        })
+        .collect();
+    // A map has no order of its own. The first of equally good files wins.
+    copies.sort_unstable_by_key(|copy| copy.file);
+    best_copy(copies, optimize).map_or(0, |copy| copy.file)
+}
+
+/// The copy to select, or None if there are none. The best one wins however
+/// little it is better by: only between equals does what comes next count.
+fn best_copy(mut copies: Vec<Placement>, optimize: Optimize) -> Option<Placement> {
+    match optimize {
+        Optimize::Space => {
+            select_lowest(&mut copies, |copy| copy.size);
+            // Seeks matter little here, so saving work comes before them.
+            select_most_shared(&mut copies);
+            select_lowest(&mut copies, |copy| copy.fragments);
+        }
+        Optimize::Contiguity => {
+            select_lowest(&mut copies, |copy| copy.fragments);
+            select_lowest(&mut copies, |copy| copy.size);
+            select_most_shared(&mut copies);
+        }
+    }
+    copies.first().copied()
+}
+
+/// Selects the copies with the lowest `value`.
+fn select_lowest(copies: &mut Vec<Placement>, value: impl Fn(&Placement) -> u64) {
+    let lowest = copies.iter().map(&value).min().unwrap_or(0);
+    copies.retain(|copy| value(copy) == lowest);
+}
+
+/// Selects the copies the most files share, so the fewest need deduping.
+fn select_most_shared(copies: &mut Vec<Placement>) {
+    let most = copies.iter().map(|copy| copy.sharing).max().unwrap_or(0);
+    copies.retain(|copy| copy.sharing == most);
+}
+
+/// The bytes the file's data takes on disk. FIEMAP says which of it is
+/// compressed, but not to what size. btrfs only tells that to root: without
+/// it, compressed data is taken to be half its size.
+fn size_on_disk(file: &Candidate, layout: &Layout) -> u64 {
+    if layout.compressed == 0 {
+        return layout.plain;
+    }
+    let compressed_size = match reopen(file) {
+        Ok(Some(file)) => sys::compressed_size(&file).ok(),
+        _ => None,
+    };
+    layout.plain + compressed_size.unwrap_or(layout.compressed / 2)
 }
 
 /// Gathers the files into groups with the same contents on one filesystem,
@@ -130,6 +207,24 @@ pub fn groups(mut hashed: Vec<Hashed>) -> Vec<Group> {
     groups
 }
 
+/// What to optimize for on each filesystem the directories are on, unless
+/// told: contiguity on a hard disk, where every seek is slow, and space
+/// elsewhere, or when the kind of disk can't be told.
+fn default_optimize(dirs: &[PathBuf]) -> HashMap<FsId, Optimize> {
+    let mut defaults = HashMap::new();
+    for dir in dirs {
+        let Ok(fsid) = File::open(dir).and_then(|dir| sys::fs_id(&dir)) else {
+            continue;
+        };
+        let optimize = match sys::is_rotational(dir) {
+            Some(true) => Optimize::Contiguity,
+            Some(false) | None => Optimize::Space,
+        };
+        defaults.insert(fsid, optimize);
+    }
+    defaults
+}
+
 /// Dedupes every group in `groups`, in that order. Under `--dry-run`,
 /// everything but the FIDEDUPERANGE calls themselves is done. A hash in `db`
 /// found to be wrong is forgotten.
@@ -140,13 +235,21 @@ pub fn dedupe(
     stats: &Stats,
     fsids: &FsIds,
 ) -> Result<()> {
+    let defaults = match options.optimize {
+        Some(_) => HashMap::new(),
+        None => default_optimize(&options.dirs),
+    };
     let bar = report::count_bar("Phase 4/4: deduping", groups.len() as u64, "groups");
     stats.show(&bar);
     // par_iter would split the list in halves for threads to take, and so
     // start on the small groups at the back right away. par_bridge hands
     // out the groups one by one, in order.
     groups.iter().par_bridge().for_each(|group| {
-        if let Err(e) = dedupe_group(group, db, options, stats, fsids) {
+        let optimize = options
+            .optimize
+            .or_else(|| defaults.get(&group.fsid).copied())
+            .unwrap_or(Optimize::Space);
+        if let Err(e) = dedupe_group(group, optimize, db, options, stats, fsids) {
             stats.warn(format!("{e:#}"));
             Stats::add(&stats.warnings, 1);
         }
@@ -158,6 +261,7 @@ pub fn dedupe(
 
 fn dedupe_group(
     group: &Group,
+    optimize: Optimize,
     db: &Db,
     options: &Options,
     stats: &Stats,
@@ -169,7 +273,7 @@ fn dedupe_group(
     }
     Stats::add(&stats.groups, 1);
 
-    let source_index = choose_source(&files);
+    let source_index = choose_source(&files, optimize);
     let source = &files[source_index];
     let mut to_dedupe = Vec::new();
     for (i, file) in files.iter().enumerate() {
@@ -319,6 +423,12 @@ fn check(
         return None;
     }
 
+    // Not one to be overwritten in place.
+    if sys::is_nocow(&file) {
+        Stats::add(&stats.nocow, 1);
+        return None;
+    }
+
     // Where its data is stored: inline can't be shared, unknown is deduped.
     let storage = match sys::extent_map(&file) {
         Ok(Storage::Inline) => {
@@ -420,8 +530,10 @@ fn dedupe_chunks(
 
 #[cfg(test)]
 mod tests {
+    use super::Optimize::{Contiguity, Space};
     use super::*;
     use crate::find::Dir;
+    use crate::sys::Extent;
     use std::sync::Arc;
 
     /// A file whose data is stored at `physical`, or somewhere unknown.
@@ -441,24 +553,110 @@ mod tests {
             path: PathBuf::new(),
             dev: 0,
             storage: match physical {
-                Some(physical) => Storage::Extents(vec![Extent {
-                    logical: 0,
-                    physical,
-                    length: 8192,
-                }]),
+                Some(physical) => stored(&[physical], 8192, 0),
                 None => Storage::Unknown,
             },
         }
     }
 
+    /// Storage in fragments at these addresses, with so many bytes in plain
+    /// and compressed extents.
+    fn stored(physical: &[u64], plain: u64, compressed: u64) -> Storage {
+        let length = (plain + compressed) / physical.len() as u64;
+        Storage::Extents(Layout {
+            extents: physical
+                .iter()
+                .enumerate()
+                .map(|(i, &physical)| Extent {
+                    logical: i as u64 * length,
+                    physical,
+                    length,
+                })
+                .collect(),
+            fragments: physical.len() as u64,
+            plain,
+            compressed,
+        })
+    }
+
     #[test]
-    fn the_source_is_the_most_shared() {
+    fn between_equal_copies_the_source_is_the_most_shared() {
         let (a, b) = (Some(1 << 20), Some(2 << 20));
-        assert_eq!(choose_source(&[file(a), file(b), file(b)]), 1);
-        assert_eq!(choose_source(&[file(a), file(b)]), 0);
-        assert_eq!(choose_source(&[file(None), file(b), file(None)]), 1);
-        assert_eq!(choose_source(&[file(None), file(None)]), 0);
-        assert_eq!(choose_source(&[file(None), file(a), file(b), file(b)]), 2);
+        for optimize in [Space, Contiguity] {
+            let choose = |files: &[Candidate]| choose_source(files, optimize);
+            assert_eq!(choose(&[file(a), file(b), file(b)]), 1);
+            assert_eq!(choose(&[file(a), file(b)]), 0);
+            assert_eq!(choose(&[file(None), file(b), file(None)]), 1);
+            assert_eq!(choose(&[file(None), file(None)]), 0);
+            assert_eq!(choose(&[file(None), file(a), file(b), file(b)]), 2);
+        }
+    }
+
+    #[test]
+    fn the_source_depends_on_what_is_optimized_for() {
+        let with = |storage| Candidate {
+            storage,
+            ..file(None)
+        };
+        // These files can't be opened, so the size of the compressed one is
+        // estimated, as it is without root.
+        let files = [
+            file(None),
+            with(stored(&[1 << 20], 8192, 0)),
+            with(stored(&[2 << 20, 4 << 20], 0, 8192)),
+        ];
+        assert_eq!(choose_source(&files, Space), 2);
+        assert_eq!(choose_source(&files, Contiguity), 1);
+    }
+
+    /// Which of the copies, given as (sharing, size, fragments), is chosen.
+    fn chosen(copies: &[(u64, u64, u64)], optimize: Optimize) -> usize {
+        let copies = copies
+            .iter()
+            .enumerate()
+            .map(|(file, &(sharing, size, fragments))| Placement {
+                file,
+                sharing,
+                size,
+                fragments,
+            })
+            .collect();
+        best_copy(copies, optimize).unwrap().file
+    }
+
+    #[test]
+    fn space_and_contiguity_choose_differently() {
+        let copies = [(1, 1000, 1), (1, 300, 50)];
+        assert_eq!(chosen(&copies, Space), 1);
+        assert_eq!(chosen(&copies, Contiguity), 0);
+    }
+
+    #[test]
+    fn what_is_optimized_for_comes_before_sharing() {
+        assert_eq!(chosen(&[(9, 1000, 1), (1, 300, 1)], Space), 1);
+        assert_eq!(chosen(&[(9, 1000, 5), (1, 1000, 1)], Contiguity), 1);
+    }
+
+    #[test]
+    fn a_tie_goes_to_the_next_criterion() {
+        // Space: sharing, then fragments.
+        assert_eq!(chosen(&[(1, 1000, 1), (2, 1000, 9)], Space), 1);
+        assert_eq!(chosen(&[(1, 1000, 9), (1, 1000, 1)], Space), 1);
+        // Contiguity: size, then sharing.
+        assert_eq!(chosen(&[(2, 1000, 3), (1, 300, 3)], Contiguity), 1);
+        assert_eq!(chosen(&[(1, 1000, 3), (2, 1000, 3)], Contiguity), 1);
+    }
+
+    #[test]
+    fn the_smallest_difference_decides() {
+        assert_eq!(chosen(&[(9, 100_000, 1), (1, 99_999, 9)], Space), 1);
+        assert_eq!(chosen(&[(9, 300, 1000), (1, 1000, 999)], Contiguity), 1);
+    }
+
+    #[test]
+    fn no_copies_no_choice() {
+        assert!(best_copy(Vec::new(), Space).is_none());
+        assert!(best_copy(Vec::new(), Contiguity).is_none());
     }
 
     #[test]

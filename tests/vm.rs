@@ -10,7 +10,7 @@
 
 mod support;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use rdedupe::db::Db;
+use rdedupe::dedupe::Optimize;
 use rdedupe::find::FsIds;
 use rdedupe::report::Stats;
 use support::{Fs, Kind, MIB};
@@ -202,6 +203,7 @@ fn hash_then_dedupe(fs: &Fs, between: impl FnOnce()) -> rdedupe::report::Counts 
         dirs: dirs.to_vec(),
         dry_run: false,
         verbose: false,
+        optimize: None,
     };
     rdedupe::dedupe::dedupe(&groups, &db, &options, &stats, &fsids).unwrap();
     db.flush().unwrap();
@@ -829,6 +831,11 @@ fn read_only_snapshots_are_left_alone() {
 
 /// Turns on zstd compression for the files made in `dir` from now on.
 fn compress(dir: &Path) {
+    compress_with(dir, "zstd");
+}
+
+/// Sets the compression of the files made in `dir` from now on.
+fn compress_with(dir: &Path, algorithm: &str) {
     support::must(
         "btrfs",
         &[
@@ -836,7 +843,7 @@ fn compress(dir: &Path) {
             "set",
             dir.to_str().unwrap(),
             "compression",
-            "zstd",
+            algorithm,
         ],
     );
 }
@@ -899,4 +906,301 @@ fn files_stored_inline_are_left_alone() {
         assert_eq!(counts.inline, 2, "{counts:?}");
     }
     assert_holds(&[&a, &b], &data);
+}
+
+type Runs = Vec<(u64, u64, u64)>;
+
+/// Writes `data` to `rel` in pieces scattered over the disk: a little at a
+/// time, each written out before the next, in turns with another file.
+fn write_fragmented(fs: &Fs, rel: &str, data: &[u8]) -> PathBuf {
+    use std::io::Write;
+    let path = fs.write(rel, &[]);
+    let mut file = fs::File::create(&path).unwrap();
+    let mut other = fs::File::create(fs.path(&format!("{rel}.other"))).unwrap();
+    for piece in data.chunks(256 * 1024) {
+        for file in [&mut file, &mut other] {
+            file.write_all(piece).unwrap();
+            file.sync_all().unwrap();
+        }
+    }
+    // Not a copy of the data itself.
+    other.write_all(b"other").unwrap();
+    path
+}
+
+/// How often reading the file goes elsewhere on disk by more than a
+/// compressed extent could take.
+fn jumps(runs: &Runs) -> usize {
+    runs.windows(2)
+        .filter(|pair| {
+            let (at, len) = (pair[0].1, pair[0].2);
+            !(at..=at + len).contains(&pair[1].1)
+        })
+        .count()
+}
+
+/// Reflinks `from` to `to`, so the two share their storage from the start.
+fn reflink(from: &Path, to: &Path) {
+    support::must(
+        "cp",
+        &[
+            "--reflink=always",
+            from.to_str().unwrap(),
+            to.to_str().unwrap(),
+        ],
+    );
+    assert!(support::shared(from, to), "fixture: a reflink shares");
+}
+
+/// Asserts that all of `files` are stored where `selected` says, and hold `data`.
+fn assert_selected(files: &[&Path], selected: &Runs, data: &[u8], what: &str) {
+    for file in files {
+        assert_eq!(
+            &support::storage(file),
+            selected,
+            "{what}: {}",
+            file.display()
+        );
+    }
+    assert_holds(files, data);
+}
+
+/// Four files with the same contents, three of which share a copy that is
+/// plain and in one piece. The fourth is compressed, and scattered.
+struct Mixed {
+    data: Vec<u8>,
+    files: Vec<PathBuf>,
+    contiguous: Runs,
+    small: Runs,
+}
+
+impl Mixed {
+    fn new(fs: &Fs) -> Mixed {
+        let data = compressible(70, 4 * MIB);
+        let plain = fs.write("plain/0", &data);
+        fs::File::open(&plain).unwrap().sync_all().unwrap();
+        let mut files = vec![plain];
+        for i in 1..3 {
+            let link = fs.path(&format!("plain/{i}"));
+            reflink(&files[0], &link);
+            files.push(link);
+        }
+        fs::create_dir(fs.path("zstd")).unwrap();
+        compress(&fs.path("zstd"));
+        files.push(write_fragmented(fs, "zstd/f", &data));
+
+        let contiguous = support::storage(&files[0]);
+        let small = support::storage(&files[3]);
+        assert_eq!(jumps(&contiguous), 0, "fixture: {contiguous:?}");
+        assert!(jumps(&small) > 2, "fixture: {small:?}");
+        Mixed {
+            data,
+            files,
+            contiguous,
+            small,
+        }
+    }
+
+    fn assert_selected(&self, selected: &Runs, what: &str) {
+        let files: Vec<&Path> = self.files.iter().map(|f| f.as_path()).collect();
+        assert_selected(&files, selected, &self.data, what);
+    }
+}
+
+#[test]
+fn optimize_chooses_the_copy_to_select() {
+    for optimize in [Optimize::Space, Optimize::Contiguity] {
+        // Whatever the disk is: the option overrides it.
+        for rotational in [false, true] {
+            let fs = Fs::new(Kind::Btrfs);
+            fs.set_rotational(rotational);
+            let mixed = Mixed::new(&fs);
+            let (selected, deduped) = match optimize {
+                Optimize::Space => (&mixed.small, 3),
+                Optimize::Contiguity => (&mixed.contiguous, 1),
+            };
+            let run = || support::run_optimizing(&fs.db(), &[fs.root()], optimize);
+
+            let first = run();
+            assert_eq!((first.deduped, first.warnings), (deduped, 0), "{first:?}");
+            mixed.assert_selected(selected, &format!("{optimize:?}, {rotational}"));
+
+            // The choice is settled.
+            let second = run();
+            assert_eq!(
+                (second.already_shared, second.deduped),
+                (3, 0),
+                "{second:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn each_filesystem_is_optimized_for_its_disk_by_default() {
+    let (ssd, hdd) = (Fs::new(Kind::Btrfs), Fs::new(Kind::Btrfs));
+    ssd.set_rotational(false);
+    hdd.set_rotational(true);
+    let (on_ssd, on_hdd) = (Mixed::new(&ssd), Mixed::new(&hdd));
+
+    // Both in one run.
+    let counts = support::run(&ssd.db(), &[ssd.root(), hdd.root()]);
+    assert_eq!((counts.deduped, counts.warnings), (3 + 1, 0), "{counts:?}");
+    on_ssd.assert_selected(&on_ssd.small, "SSD");
+    on_hdd.assert_selected(&on_hdd.contiguous, "hard disk");
+}
+
+#[test]
+fn the_smallest_of_differently_compressed_copies_is_selected() {
+    // Half zeros, half data only zstd makes smaller: lzo gets it to over
+    // half its size, zstd to about a quarter.
+    let mut data = compressible(71, 4 * MIB);
+    for block in data.chunks_mut(512) {
+        block[..256].fill(0);
+    }
+    // Whichever is found first.
+    let orders = [["none", "lzo", "zstd"], ["zstd", "lzo", "none"]];
+    for order in orders {
+        let fs = Fs::new(Kind::Btrfs);
+        let mut files = Vec::new();
+        let mut smallest = Runs::new();
+        let mut sizes = HashMap::new();
+        for (i, algorithm) in order.into_iter().enumerate() {
+            let dir = fs.path(&i.to_string());
+            fs::create_dir(&dir).unwrap();
+            compress_with(&dir, algorithm);
+            let path = dir.join("f");
+            support::write(&path, &data);
+            let file = fs::File::open(&path).unwrap();
+            file.sync_all().unwrap();
+            sizes.insert(algorithm, rdedupe::sys::compressed_size(&file).unwrap());
+            if algorithm == "zstd" {
+                smallest = support::storage(&path);
+            }
+            files.push(path);
+        }
+        assert_eq!(sizes["none"], 0, "{sizes:?}");
+        assert!(sizes["zstd"] > 0, "{sizes:?}");
+        assert!(sizes["zstd"] < sizes["lzo"], "{sizes:?}");
+        assert!(sizes["lzo"] < data.len() as u64, "{sizes:?}");
+
+        let counts = support::run_optimizing(&fs.db(), &[fs.root()], Optimize::Space);
+        assert_eq!((counts.deduped, counts.warnings), (2, 0), "{counts:?}");
+        let files: Vec<&Path> = files.iter().map(|f| f.as_path()).collect();
+        assert_selected(&files, &smallest, &data, &format!("{order:?}"));
+    }
+}
+
+#[test]
+fn the_least_fragmented_copy_is_selected_for_contiguity() {
+    for kind in KINDS {
+        let fs = Fs::new(kind);
+        let data = support::random(72, 4 * MIB);
+        // Most files share the fragmented copy, so only its fragmentation
+        // speaks against it.
+        let scattered = write_fragmented(&fs, "a", &data);
+        let link = fs.path("b");
+        reflink(&scattered, &link);
+        let whole = fs.write("c", &data);
+        let fragmented = support::storage(&scattered);
+        let contiguous = support::storage(&whole);
+        assert!(
+            fragmented.len() > contiguous.len(),
+            "fixture: {kind:?} {fragmented:?} {contiguous:?}"
+        );
+        let files = [&*scattered, &*link, &*whole];
+
+        // Of one size, for space the most shared is selected, to save work.
+        let counts = support::run_optimizing(&fs.db(), &[fs.root()], Optimize::Space);
+        assert_eq!((counts.deduped, counts.warnings), (1, 0), "{counts:?}");
+        assert_selected(&files, &fragmented, &data, &format!("{kind:?}, space"));
+
+        // A whole copy found later is what all move to.
+        let whole = fs.write("d", &data);
+        let contiguous = support::storage(&whole);
+        assert!(fragmented.len() > contiguous.len(), "fixture: {kind:?}");
+        let counts = support::run_optimizing(&fs.db(), &[fs.root()], Optimize::Contiguity);
+        assert_eq!((counts.deduped, counts.warnings), (3, 0), "{counts:?}");
+        let files = [&*scattered, &*link, files[2], &*whole];
+        assert_selected(&files, &contiguous, &data, &format!("{kind:?}, contiguity"));
+    }
+}
+
+#[test]
+fn the_compressed_size_of_a_file_of_many_extents() {
+    let fs = Fs::new(Kind::Btrfs);
+    compress(fs.root());
+    // 1024 extents of 128 KiB, each compressed to a single block: more than
+    // one tree search returns.
+    let path = fs.write("f", &vec![b'x'; 128 * MIB as usize]);
+    let file = fs::File::open(&path).unwrap();
+    file.sync_all().unwrap();
+    assert_eq!(rdedupe::sys::compressed_size(&file).unwrap(), 1024 * 4096);
+}
+
+#[test]
+fn nocow_files_are_left_alone() {
+    let fs = Fs::new(Kind::Btrfs);
+    let data = compressible(73, 2 * MIB);
+    // Files made in it are NOCOW too.
+    let dir = fs.path("nocow");
+    fs::create_dir(&dir).unwrap();
+    support::must("chattr", &["+C", dir.to_str().unwrap()]);
+    let nocow = [fs.write("nocow/a", &data), fs.write("nocow/b", &data)];
+    for optimize in [Optimize::Space, Optimize::Contiguity] {
+        // On their own, there is nothing to dedupe.
+        let counts = support::run_optimizing(&fs.db(), &[fs.root()], optimize);
+        assert_eq!((counts.nocow, counts.groups), (2, 0), "{counts:?}");
+        assert_eq!((counts.deduped, counts.warnings), (0, 0), "{counts:?}");
+    }
+
+    // They don't get in the way of other files with the same contents.
+    let plain = fs.write("plain", &data);
+    fs::create_dir(fs.path("zstd")).unwrap();
+    compress(&fs.path("zstd"));
+    let small = fs.write("zstd/f", &data);
+    let before = nocow.each_ref().map(|file| support::storage(file));
+    let selected = support::storage(&small);
+    for deduped in [1, 0] {
+        let counts = support::run_optimizing(&fs.db(), &[fs.root()], Optimize::Space);
+        assert_eq!((counts.nocow, counts.groups), (2, 1), "{counts:?}");
+        assert_eq!(
+            (counts.deduped, counts.warnings),
+            (deduped, 0),
+            "{counts:?}"
+        );
+    }
+    assert_selected(&[&plain, &small], &selected, &data, "beside NOCOW files");
+    assert_eq!(nocow.each_ref().map(|file| support::storage(file)), before);
+    assert_holds(&[&nocow[0], &nocow[1]], &data);
+}
+
+#[test]
+fn a_copy_one_block_smaller_is_selected_for_space() {
+    let fs = Fs::new(Kind::Btrfs);
+    compress(fs.root());
+    // Compressed to one block for each 128 KiB. Three files share a copy
+    // with its last 128 KiB written in two halves, which takes a block more.
+    let data = vec![b'x'; 8 * MIB as usize];
+    let split = data.len() - 64 * 1024;
+    let larger = fs.write("0", &data[..split]);
+    let mut file = fs::OpenOptions::new().append(true).open(&larger).unwrap();
+    file.sync_all().unwrap();
+    std::io::Write::write_all(&mut file, &data[split..]).unwrap();
+    file.sync_all().unwrap();
+    let links = ["1", "2"].map(|name| fs.path(name));
+    for link in &links {
+        reflink(&larger, link);
+    }
+    let smaller = fs.write("3", &data);
+    let small = fs::File::open(&smaller).unwrap();
+    small.sync_all().unwrap();
+    assert_eq!(rdedupe::sys::compressed_size(&small).unwrap(), 64 * 4096);
+    assert_eq!(rdedupe::sys::compressed_size(&file).unwrap(), 65 * 4096);
+
+    let selected = support::storage(&smaller);
+    let counts = support::run_optimizing(&fs.db(), &[fs.root()], Optimize::Space);
+    assert_eq!((counts.deduped, counts.warnings), (3, 0), "{counts:?}");
+    let files = [&*larger, &*links[0], &*links[1], &*smaller];
+    assert_selected(&files, &selected, &data, "one block smaller");
 }

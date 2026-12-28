@@ -45,6 +45,8 @@ pub struct Counts {
     /// Files whose data is stored inline in the metadata, where it can't be
     /// shared, left out of phase 4.
     pub inline: u64,
+    /// Files set to be overwritten in place (NOCOW), left out of phase 4.
+    pub nocow: u64,
     /// Files FIEMAP couldn't say the storage of, deduped whether or not they
     /// already shared it.
     pub unknown_storage: u64,
@@ -73,6 +75,7 @@ pub struct Stats {
     pub stale: AtomicU64,
     pub differs: AtomicU64,
     pub inline: AtomicU64,
+    pub nocow: AtomicU64,
     pub unknown_storage: AtomicU64,
     pub warnings: AtomicU64,
     /// Whether to report what's only worth knowing with --verbose.
@@ -119,6 +122,7 @@ impl Stats {
             stale: Stats::get(&self.stale),
             differs: Stats::get(&self.differs),
             inline: Stats::get(&self.inline),
+            nocow: Stats::get(&self.nocow),
             unknown_storage: Stats::get(&self.unknown_storage),
             warnings: Stats::get(&self.warnings),
         }
@@ -300,6 +304,9 @@ impl Counts {
         }
         if self.inline > 0 {
             println!("Stored inline, can't be shared, skipped: {}", self.inline);
+        }
+        if self.nocow > 0 {
+            println!("Set to NOCOW, skipped: {}", self.nocow);
         }
         if self.unknown_storage > 0 {
             println!(

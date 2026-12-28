@@ -5,6 +5,7 @@ use std::process::ExitCode;
 use clap::Parser;
 
 use rdedupe::Options;
+use rdedupe::dedupe::Optimize;
 use rdedupe::report::Stats;
 
 #[derive(Parser)]
@@ -39,6 +40,11 @@ struct Args {
     /// when any DIR is on a hard disk.
     #[arg(short, long, value_name = "N")]
     jobs: Option<NonZeroUsize>,
+    /// Which of several identical files the others are made to share the
+    /// storage of. Defaults to contiguity for files on a hard disk, and to
+    /// space for all others.
+    #[arg(long, value_name = "FOR")]
+    optimize: Option<Optimize>,
 }
 
 fn main() -> ExitCode {
@@ -63,6 +69,7 @@ fn main() -> ExitCode {
         dirs: args.dirs,
         dry_run: args.dry_run,
         verbose: args.verbose,
+        optimize: args.optimize,
     };
     let stats = Stats::new(options.verbose);
     let result = rdedupe::run(&options, &stats);
@@ -76,4 +83,28 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn optimize(args: &[&str]) -> Result<Option<Optimize>, clap::Error> {
+        let args = ["rdedupe", "db", "dir"].iter().chain(args);
+        Args::try_parse_from(args).map(|args| args.optimize)
+    }
+
+    #[test]
+    fn the_optimize_option() {
+        assert_eq!(optimize(&[]).unwrap(), None);
+        assert_eq!(
+            optimize(&["--optimize", "space"]).unwrap(),
+            Some(Optimize::Space)
+        );
+        assert_eq!(
+            optimize(&["--optimize=contiguity"]).unwrap(),
+            Some(Optimize::Contiguity)
+        );
+        assert!(optimize(&["--optimize", "speed"]).is_err());
+    }
 }

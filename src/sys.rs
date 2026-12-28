@@ -1,6 +1,7 @@
 //! The kernel calls rdedupe needs beyond what std offers: FIDEDUPERANGE,
-//! and whether the filesystem has it, FIEMAP, the filesystem's identity,
-//! whether it is on a spinning disk, and fadvise.
+//! and whether the filesystem has it, FIEMAP, the size of compressed data on
+//! btrfs, the filesystem's identity, whether it is on a spinning disk, and
+//! fadvise.
 
 use std::ffi::{c_int, c_ulong, c_void};
 use std::fs::File;
@@ -11,20 +12,22 @@ use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
 use linux_raw_sys::btrfs::{
-    BTRFS_ROOT_SUBVOL_RDONLY, btrfs_ioctl_fs_info_args, btrfs_ioctl_get_subvol_info_args,
+    BTRFS_EXTENT_DATA_KEY, BTRFS_ROOT_SUBVOL_RDONLY, btrfs_file_extent_item,
+    btrfs_ioctl_fs_info_args, btrfs_ioctl_get_subvol_info_args, btrfs_ioctl_search_header,
+    btrfs_ioctl_search_key,
 };
 use linux_raw_sys::general::{
     __IncompleteArrayField, BTRFS_SUPER_MAGIC, EXFAT_SUPER_MAGIC, EXT4_SUPER_MAGIC,
-    F2FS_SUPER_MAGIC, FILE_DEDUPE_RANGE_DIFFERS, FILE_DEDUPE_RANGE_SAME, MSDOS_SUPER_MAGIC,
-    NFS_SUPER_MAGIC, POSIX_FADV_DONTNEED, POSIX_FADV_NOREUSE, POSIX_FADV_SEQUENTIAL,
-    POSIX_FADV_WILLNEED, SMB2_SUPER_MAGIC, TMPFS_MAGIC, XFS_SUPER_MAGIC, file_dedupe_range,
-    file_dedupe_range_info, fsuuid2, statfs,
+    F2FS_SUPER_MAGIC, FILE_DEDUPE_RANGE_DIFFERS, FILE_DEDUPE_RANGE_SAME, FS_NOCOW_FL,
+    MSDOS_SUPER_MAGIC, NFS_SUPER_MAGIC, POSIX_FADV_DONTNEED, POSIX_FADV_NOREUSE,
+    POSIX_FADV_SEQUENTIAL, POSIX_FADV_WILLNEED, SMB2_SUPER_MAGIC, TMPFS_MAGIC, XFS_SUPER_MAGIC,
+    file_dedupe_range, file_dedupe_range_info, fsuuid2, statfs,
 };
 use linux_raw_sys::ioctl::{
-    BTRFS_IOC_FS_INFO, BTRFS_IOC_GET_SUBVOL_INFO, FIDEDUPERANGE, FIEMAP_EXTENT_DATA_ENCRYPTED,
-    FIEMAP_EXTENT_DATA_INLINE, FIEMAP_EXTENT_DATA_TAIL, FIEMAP_EXTENT_DELALLOC,
-    FIEMAP_EXTENT_ENCODED, FIEMAP_EXTENT_LAST, FIEMAP_EXTENT_NOT_ALIGNED, FIEMAP_EXTENT_UNKNOWN,
-    FIEMAP_FLAG_SYNC, FS_IOC_FIEMAP,
+    BTRFS_IOC_FS_INFO, BTRFS_IOC_GET_SUBVOL_INFO, BTRFS_IOC_TREE_SEARCH_V2, FIDEDUPERANGE,
+    FIEMAP_EXTENT_DATA_ENCRYPTED, FIEMAP_EXTENT_DATA_INLINE, FIEMAP_EXTENT_DATA_TAIL,
+    FIEMAP_EXTENT_DELALLOC, FIEMAP_EXTENT_ENCODED, FIEMAP_EXTENT_LAST, FIEMAP_EXTENT_NOT_ALIGNED,
+    FIEMAP_EXTENT_UNKNOWN, FIEMAP_FLAG_SYNC, FS_IOC_FIEMAP, FS_IOC_GETFLAGS,
 };
 
 unsafe extern "C" {
@@ -117,6 +120,19 @@ pub fn is_read_only_subvolume(dir: &Path) -> io::Result<bool> {
         return Err(io::Error::last_os_error());
     }
     Ok(info.flags & BTRFS_ROOT_SUBVOL_RDONLY as u64 != 0)
+}
+
+/// Whether `file` is set to NOCOW on btrfs, as `chattr +C` does: to be
+/// overwritten in place, so that it doesn't fragment. Sharing its data would
+/// undo that, as the next write to it has to go elsewhere. btrfs also refuses
+/// to dedupe such a file, which has no checksums, against one that has them.
+/// False if it can't tell, as on filesystems without such flags.
+pub fn is_nocow(file: &File) -> bool {
+    // The request's number says it is a long, but the kernel writes an int.
+    let mut flags: u32 = 0;
+    let request = FS_IOC_GETFLAGS as c_ulong;
+    let result = unsafe { ioctl(file.as_raw_fd(), request, (&raw mut flags).cast()) };
+    result == 0 && flags & FS_NOCOW_FL != 0
 }
 
 /// Whether `dir` is stored on a spinning disk, as the kernel's `rotational`
@@ -366,14 +382,27 @@ const NO_ADDRESS: u32 = FIEMAP_EXTENT_UNKNOWN
 /// Where a file's data is stored, as far as FIEMAP can tell.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Storage {
-    /// In these extents. Two files with the same extents share all their
-    /// data.
-    Extents(Vec<Extent>),
+    /// In extents, laid out like this.
+    Extents(Layout),
     /// Some of it inline in the filesystem's metadata, as btrfs keeps small
     /// files. Data there can't be shared: deduping it does nothing.
     Inline,
     /// Somewhere the kernel can't say, for some of it.
     Unknown,
+}
+
+/// The extents a file's data is stored in.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub struct Layout {
+    /// The extents. Two files with the same ones share all their data.
+    pub extents: Vec<Extent>,
+    /// How many pieces the data is in on disk, as [`fragments`] counts them.
+    pub fragments: u64,
+    /// The bytes of the file stored as they are.
+    pub plain: u64,
+    /// The bytes of the file stored compressed: their size in the file, not
+    /// the smaller one on disk. For that, see [`compressed_size`].
+    pub compressed: u64,
 }
 
 /// Where the file's data is stored. Neighbouring extents are merged, as
@@ -396,7 +425,7 @@ pub fn extent_map(file: &File) -> io::Result<Storage> {
             encoded: e.fe_flags & FIEMAP_EXTENT_ENCODED != 0,
         });
     }
-    Ok(Storage::Extents(merge(&pieces)))
+    Ok(Storage::Extents(layout(&pieces)))
 }
 
 /// Every extent of the file, as FIEMAP reports them, asked for
@@ -432,6 +461,140 @@ struct Piece {
     extent: Extent,
     /// Stored compressed (or otherwise encoded).
     encoded: bool,
+}
+
+/// Sums up the extents FIEMAP reported for a file, given in the order of the
+/// file.
+fn layout(pieces: &[Piece]) -> Layout {
+    let bytes = |encoded: bool| {
+        pieces
+            .iter()
+            .filter(|piece| piece.encoded == encoded)
+            .map(|piece| piece.extent.length)
+            .sum()
+    };
+    Layout {
+        extents: merge(pieces),
+        fragments: fragments(pieces),
+        plain: bytes(false),
+        compressed: bytes(true),
+    }
+}
+
+/// The largest a compressed extent of btrfs gets.
+const MAX_COMPRESSED: u64 = 128 << 10;
+
+/// How many pieces the data is in on disk: how often reading it start to end
+/// has to go elsewhere, and once to get there.
+///
+/// btrfs compresses at most 128 KiB into one extent, so a compressed file has
+/// many, though they may well lie one after the other. FIEMAP doesn't say
+/// where a compressed extent ends on disk. The next is taken to follow on from
+/// it if it starts no further on than the largest one could end: at worst,
+/// that is a gap too small to be worth a seek.
+fn fragments(pieces: &[Piece]) -> u64 {
+    let jumps = pieces
+        .windows(2)
+        .filter(|pair| {
+            let (last, next) = (pair[0].extent, pair[1].extent.physical);
+            let follows_on = if pair[0].encoded {
+                (last.physical..=last.physical + MAX_COMPRESSED).contains(&next)
+            } else {
+                next == last.physical + last.length
+            };
+            !follows_on
+        })
+        .count();
+    if pieces.is_empty() {
+        0
+    } else {
+        jumps as u64 + 1
+    }
+}
+
+/// Bytes of results asked of one tree search.
+const SEARCH_BUFFER: usize = 64 << 10;
+
+/// `struct btrfs_ioctl_search_args_v2`, with room for the results.
+#[repr(C)]
+struct TreeSearch {
+    key: btrfs_ioctl_search_key,
+    buf_size: u64,
+    buf: [u8; SEARCH_BUFFER],
+}
+
+/// The bytes the file's compressed data takes on disk, read from btrfs's own
+/// metadata: nothing else says. Needs root, and fails without it, or on
+/// another filesystem. Of an extent the file only uses a part of, the same
+/// part of its size is counted.
+pub fn compressed_size(file: &File) -> io::Result<u64> {
+    let ino = file.metadata()?.ino();
+    let mut search: Box<TreeSearch> = Box::new(unsafe { zeroed() });
+    let mut total = 0;
+    let mut start = 0;
+    loop {
+        // The file's extents from `start` on, in the subvolume it is in,
+        // which is what tree 0 stands for.
+        search.key = btrfs_ioctl_search_key {
+            min_objectid: ino,
+            max_objectid: ino,
+            min_type: BTRFS_EXTENT_DATA_KEY,
+            max_type: BTRFS_EXTENT_DATA_KEY,
+            min_offset: start,
+            max_offset: u64::MAX,
+            max_transid: u64::MAX,
+            nr_items: u32::MAX,
+            ..unsafe { zeroed() }
+        };
+        search.buf_size = SEARCH_BUFFER as u64;
+        let request = BTRFS_IOC_TREE_SEARCH_V2 as c_ulong;
+        if unsafe { ioctl(file.as_raw_fd(), request, (&raw mut *search).cast()) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if search.key.nr_items == 0 {
+            return Ok(total);
+        }
+        // Each result is a header, then as many bytes as it says.
+        let mut results = &search.buf[..];
+        for _ in 0..search.key.nr_items {
+            let header: btrfs_ioctl_search_header = unsafe { read_struct(results)? };
+            results = &results[size_of::<btrfs_ioctl_search_header>()..];
+            let item = results
+                .get(..header.len as usize)
+                .ok_or(io::ErrorKind::InvalidData)?;
+            results = &results[item.len()..];
+            total += compressed_extent_size(item);
+            start = header.offset + 1;
+        }
+    }
+}
+
+/// The bytes on disk of a `struct btrfs_file_extent_item`, if it is
+/// compressed: 0 if not, or if it is inline, and so cut short.
+fn compressed_extent_size(item: &[u8]) -> u64 {
+    let Ok(item) = (unsafe { read_struct::<btrfs_file_extent_item>(item) }) else {
+        return 0;
+    };
+    let whole = u64::from_le(item.ram_bytes);
+    if item.compression == 0 || whole == 0 {
+        return 0;
+    }
+    let used = u64::from_le(item.num_bytes);
+    let on_disk = u64::from_le(item.disk_num_bytes);
+    (on_disk as u128 * used as u128 / whole as u128) as u64
+}
+
+/// Reads a kernel struct from the start of `bytes`, wherever that is aligned.
+///
+/// # Safety
+///
+/// Any bytes must be valid for a `T`, as they are for a struct of plain
+/// integers.
+unsafe fn read_struct<T: Copy>(bytes: &[u8]) -> io::Result<T> {
+    if bytes.len() < size_of::<T>() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(unsafe { bytes.as_ptr().cast::<T>().read_unaligned() })
 }
 
 /// Merges extents that follow on from each other into one. A filesystem may
@@ -515,6 +678,59 @@ mod tests {
         assert_eq!(merge(&plain).len(), 2);
         let mixed = [piece(0, 100, 16, false), piece(16, 100, 16, true)];
         assert_eq!(merge(&mixed).len(), 2);
+    }
+
+    #[test]
+    fn a_layout_tells_plain_and_compressed_data_apart() {
+        let layout = layout(&[piece(0, 100, 16, true), piece(16, 1 << 20, 5, false)]);
+        assert_eq!((layout.compressed, layout.plain), (16, 5));
+        assert_eq!(layout.fragments, 2);
+    }
+
+    #[test]
+    fn fragments_are_counted_by_jumps_on_disk() {
+        assert_eq!(fragments(&[]), 0);
+        assert_eq!(fragments(&[piece(0, 100, 10, false)]), 1);
+        // Contiguous on disk, with a hole in the file.
+        let hole = [piece(0, 100, 10, false), piece(50, 110, 5, false)];
+        assert_eq!(fragments(&hole), 1);
+        let forward = [piece(0, 100, 10, false), piece(10, 200, 5, false)];
+        assert_eq!(fragments(&forward), 2);
+        let backward = [piece(0, 100, 10, false), piece(10, 50, 5, false)];
+        assert_eq!(fragments(&backward), 2);
+    }
+
+    #[test]
+    fn compressed_extents_after_each_other_are_one_fragment() {
+        const LEN: u64 = MAX_COMPRESSED;
+        // Each compressed to a quarter, then one cut in two, then the rest.
+        let packed = [
+            piece(0, LEN, LEN, true),
+            piece(LEN, LEN + LEN / 4, LEN / 2, true),
+            piece(LEN + LEN / 2, LEN + LEN / 4, LEN / 2, true),
+            piece(2 * LEN, LEN + LEN / 2, LEN, true),
+        ];
+        assert_eq!(fragments(&packed), 1);
+        let backward = [piece(0, 9 * LEN, LEN, true), piece(LEN, LEN, LEN, true)];
+        assert_eq!(fragments(&backward), 2);
+        let far = [piece(0, LEN, LEN, true), piece(LEN, 3 * LEN, LEN, true)];
+        assert_eq!(fragments(&far), 2);
+    }
+
+    #[test]
+    fn the_size_of_a_compressed_extent() {
+        let item = |compression: u8, used: u64| {
+            let mut item = vec![0u8; size_of::<btrfs_file_extent_item>()];
+            item[8..16].copy_from_slice(&131072u64.to_le_bytes()); // ram_bytes
+            item[16] = compression;
+            item[29..37].copy_from_slice(&40960u64.to_le_bytes()); // disk_num_bytes
+            item[45..53].copy_from_slice(&used.to_le_bytes()); // num_bytes
+            item
+        };
+        assert_eq!(compressed_extent_size(&item(3, 131072)), 40960);
+        assert_eq!(compressed_extent_size(&item(3, 65536)), 20480);
+        assert_eq!(compressed_extent_size(&item(0, 131072)), 0);
+        assert_eq!(compressed_extent_size(&item(3, 131072)[..30]), 0);
     }
 
     #[test]

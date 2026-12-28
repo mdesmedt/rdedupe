@@ -1,5 +1,10 @@
 # rdedupe changelog
 
+## 0.2 (planned)
+
+- Add `--optimize` to choose which copy of identical files is used as source: `space` for the smallest on disk, `contiguity` for the least fragmented. Defaults to contiguity on hard disks and space elsewhere. Before, a compressed or contiguous copy could be lost to a less optimal one.
+- Skip files set to NOCOW on btrfs (`chattr +C`)
+
 ## 0.1.1
 
 - Cut memory usage approximately in half

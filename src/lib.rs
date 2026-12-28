@@ -34,6 +34,7 @@ use std::path::PathBuf;
 use anyhow::Result;
 
 use crate::db::Db;
+use crate::dedupe::Optimize;
 use crate::find::FsIds;
 use crate::report::Stats;
 
@@ -46,6 +47,10 @@ pub struct Options {
     pub dry_run: bool,
     /// Print every file deduped, and every file skipped because it changed.
     pub verbose: bool,
+    /// What to look for in the copy of each group selected as the source.
+    /// None goes by the disk: contiguity on a filesystem on a hard disk, space
+    /// elsewhere.
+    pub optimize: Option<Optimize>,
 }
 
 /// A whole run: the four phases, one after the other.
