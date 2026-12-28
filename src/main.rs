@@ -10,6 +10,7 @@ use rdedupe::report::Stats;
 
 #[derive(Parser)]
 #[command(
+    version,
     about = "Deduplicate identical files with FIDEDUPERANGE, keeping their hashes in a database",
     next_line_help = true,
     after_help = "\
@@ -92,6 +93,16 @@ mod tests {
     fn optimize(args: &[&str]) -> Result<Option<Optimize>, clap::Error> {
         let args = ["rdedupe", "db", "dir"].iter().chain(args);
         Args::try_parse_from(args).map(|args| args.optimize)
+    }
+
+    #[test]
+    fn the_version_is_the_one_in_cargo_toml() {
+        let Err(shown) = Args::try_parse_from(["rdedupe", "--version"]) else {
+            panic!("--version must not need the other arguments");
+        };
+        assert_eq!(shown.kind(), clap::error::ErrorKind::DisplayVersion);
+        let expected = concat!("rdedupe ", env!("CARGO_PKG_VERSION"), "\n");
+        assert_eq!(shown.to_string(), expected);
     }
 
     #[test]

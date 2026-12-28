@@ -52,6 +52,8 @@ Options:
 
   -h, --help
           Print help (see a summary with '-h')
+  -V, --version
+          Print version
 ```
 
 For example, first a dry run (which also populates the database):
